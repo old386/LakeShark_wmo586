@@ -1,8 +1,9 @@
 /*
- * DUPLA SENA (duplasena.c) - Desdobramentos, Filtros, Backtest e Base CSV para LakeShark
+ * DUPLA SENA (duplasena.c) - v1.1
+ * Desdobramentos, Filtros, Backtest e Base CSV para LakeShark (API 2.3+)
  *
- * Salve em uma pasta propria (ex.: duplasena/duplasena.c) SEM copiar lakeshark_app.h.
- * Base historica no SD : /sdcard/duplasena.csv  (ate #3035 + novos sorteios manuais)
+ * Salve em uma pasta propria (ex.: my-apps/duplasena/duplasena.c) SEM copiar lakeshark_app.h.
+ * Base historica no SD : /sdcard/duplasena.csv  (leitura/gravacao fatiada <= 32 KB por bloco)
  * Exportacao no SD     : /sdcard/duplasena.txt
  */
 #define LAP_TARGET_API_23
@@ -21,6 +22,8 @@
 #define MAX_FIXED       5
 #define MAX_GAMES       1500
 #define COMB_BATCH      500
+#define SD_CHUNK_BYTES  32768u
+#define MAX_CSV_BYTES   (512u * 1024u)
 #define HIST_CSV_PATH   "/sdcard/duplasena.csv"
 #define EXPORT_TXT_PATH "/sdcard/duplasena.txt"
 
@@ -94,6 +97,7 @@ static int   hits_cnt = 0;
 
 enum {
     ACT_NONE = 0,
+    ACT_EXIT,
     ACT_TAB,
     ACT_PICK_NUM,
     ACT_SEL_MODE,
@@ -168,20 +172,22 @@ static int      new_concurso = 1;
 static char     new_data[16] = "25/11/2026";
 static bool     new_picks[51];
 
-/* SD assincrono (API 2.3+) */
+/* SD assincrono fatiado (API 2.3+, blocos <= 32 KB) */
 static int      sd_op = SDOP_NONE;
 static int      sd_job = -1;
 static char    *sd_buf = NULL;
 static uint32_t sd_buf_len = 0;
+static uint32_t sd_buf_off = 0;
+static uint32_t sd_chunk_len = 0;
 
 /* Dialogos nativos */
 static int      dlg_h = -1;
 static int      dlg_kind = DLG_NONE;
 
-/* ---- Utilitarios ---- */
+/* ---- Utilitarios (sem strtok e sem __popcountdi2) ---- */
 static void set_status(const char *msg, bool is_err)
 {
-    snprintf(status_msg, sizeof status_msg, "%s", msg);
+    snprintf(status_msg, sizeof status_msg, "%s", msg ? msg : "");
     status_err = is_err;
     status_until = lap_millis() + (is_err ? 4000u : 3000u);
     if (is_err) {
@@ -199,7 +205,63 @@ static int clamp_int(int v, int lo, int hi)
 
 static int popcount50(uint64_t m)
 {
-    return __builtin_popcountll(m & 0x0007FFFFFFFFFFFEULL);
+    m &= 0x0007FFFFFFFFFFFEULL;
+    m = m - ((m >> 1) & 0x5555555555555555ULL);
+    m = (m & 0x3333333333333333ULL) + ((m >> 2) & 0x3333333333333333ULL);
+    m = (m + (m >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int)((m * 0x0101010101010101ULL) >> 56);
+}
+
+static int parse_pos_int(const char *s)
+{
+    if (!s) return 0;
+    while (*s == ' ' || *s == '\t') s++;
+    int v = 0;
+    while (*s >= '0' && *s <= '9') {
+        if (v < 100000000) v = v * 10 + (*s - '0');
+        s++;
+    }
+    return v;
+}
+
+static char *find_nl(char *p)
+{
+    while (*p) {
+        if (*p == '\n') return p;
+        p++;
+    }
+    return NULL;
+}
+
+static char *next_csv_tok(char **cursor)
+{
+    char *p = *cursor;
+    if (!p) return NULL;
+    while (*p == ',' || *p == ';') p++;
+    if (!*p) {
+        *cursor = p;
+        return NULL;
+    }
+    char *start = p;
+    while (*p && *p != ',' && *p != ';') p++;
+    if (*p) {
+        *p = '\0';
+        *cursor = p + 1;
+    } else {
+        *cursor = p;
+    }
+    return start;
+}
+
+static bool is_csv_header(const char *s)
+{
+    static const char hdr[] = "concurso";
+    for (int i = 0; i < 8; i++) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        if (c != hdr[i]) return false;
+    }
+    return (s[8] == ',' || s[8] == ';');
 }
 
 static void add_hit(int x0, int y0, int x1, int y1, int act, int param)
@@ -282,7 +344,7 @@ static void recompute_stats(void)
     last_mask = 0;
     last_concurso = 0;
 
-    if (num_draws <= 0) {
+    if (num_draws <= 0 || !draws) {
         new_concurso = 1;
         return;
     }
@@ -311,7 +373,7 @@ static void recompute_stats(void)
     }
 }
 
-/* ---- Parse e SD assincrono ---- */
+/* ---- Parse e SD assincrono fatiado (suporta arquivos > 64 KB) ---- */
 static bool parse_csv_line(const char *line, draw_t *out)
 {
     const char *s = line;
@@ -325,23 +387,24 @@ static bool parse_csv_line(const char *line, draw_t *out)
         tmp[--len] = '\0';
     }
     if (len == 0) return false;
-    if (strncmp(tmp, "concurso,", 9) == 0 || strncmp(tmp, "Concurso,", 9) == 0) return false;
+    if (is_csv_header(tmp)) return false;
 
-    char *tok = strtok(tmp, ",;");
+    char *cur = tmp;
+    char *tok = next_csv_tok(&cur);
     if (!tok) return false;
-    int conc = atoi(tok);
+    int conc = parse_pos_int(tok);
     if (conc <= 0) return false;
 
-    char *dt = strtok(NULL, ",;");
+    char *dt = next_csv_tok(&cur);
     if (!dt) return false;
 
     uint64_t m = 0;
     uint8_t b[6];
     int cnt = 0;
     while (cnt < 6) {
-        char *bt = strtok(NULL, ",;");
+        char *bt = next_csv_tok(&cur);
         if (!bt) break;
-        int n = atoi(bt);
+        int n = parse_pos_int(bt);
         if (n < 1 || n > 50) return false;
         if (m & (1ULL << n)) return false;
         m |= (1ULL << n);
@@ -358,7 +421,7 @@ static bool parse_csv_line(const char *line, draw_t *out)
     }
 
     out->concurso = conc;
-    snprintf(out->data, sizeof out->data, "%s", dt);
+    snprintf(out->data, sizeof out->data, "%.15s", dt);
     out->mask = m;
     memcpy(out->balls, b, sizeof b);
     return true;
@@ -371,8 +434,33 @@ static void sd_cleanup(void)
         sd_buf = NULL;
     }
     sd_buf_len = 0;
+    sd_buf_off = 0;
+    sd_chunk_len = 0;
     sd_job = -1;
     sd_op = SDOP_NONE;
+}
+
+static bool sd_issue_read_chunk(void)
+{
+    uint32_t rem = sd_buf_len - sd_buf_off;
+    uint32_t chunk = (rem > SD_CHUNK_BYTES) ? SD_CHUNK_BYTES : rem;
+    sd_chunk_len = chunk;
+    int j = lap_sd_read(HIST_CSV_PATH, sd_buf_off, sd_buf + sd_buf_off, chunk);
+    if (j < 0) return false;
+    sd_job = j;
+    return true;
+}
+
+static bool sd_issue_write_chunk(const char *path)
+{
+    uint32_t rem = sd_buf_len - sd_buf_off;
+    uint32_t chunk = (rem > SD_CHUNK_BYTES) ? SD_CHUNK_BYTES : rem;
+    uint32_t off = (sd_buf_off == 0u) ? 0u : LAP_SD_APPEND;
+    sd_chunk_len = chunk;
+    int j = lap_sd_write(path, off, sd_buf + sd_buf_off, chunk);
+    if (j < 0) return false;
+    sd_job = j;
+    return true;
 }
 
 static void start_load_csv(void)
@@ -389,8 +477,8 @@ static void start_load_csv(void)
 
 static void start_save_csv(void)
 {
-    if (sd_op != SDOP_NONE) return;
-    size_t cap = 64u + (size_t)(num_draws + 2) * 40u;
+    if (sd_op != SDOP_NONE || !draws) return;
+    size_t cap = 64u + (size_t)(num_draws + 2) * 44u;
     sd_buf = (char *)malloc(cap);
     if (!sd_buf) {
         set_status("Sem RAM p/ gravar CSV", true);
@@ -398,7 +486,7 @@ static void start_save_csv(void)
     }
     size_t pos = 0;
     pos += (size_t)snprintf(sd_buf + pos, cap - pos, "concurso,data,b1,b2,b3,b4,b5,b6\n");
-    for (int i = 0; i < num_draws && pos + 44 < cap; i++) {
+    for (int i = 0; i < num_draws && pos + 48 < cap; i++) {
         pos += (size_t)snprintf(sd_buf + pos, cap - pos,
             "%d,%s,%02d,%02d,%02d,%02d,%02d,%02d\n",
             draws[i].concurso, draws[i].data,
@@ -406,13 +494,12 @@ static void start_save_csv(void)
             draws[i].balls[3], draws[i].balls[4], draws[i].balls[5]);
     }
     sd_buf_len = (uint32_t)pos;
-    int j = lap_sd_write(HIST_CSV_PATH, 0u, sd_buf, sd_buf_len);
-    if (j < 0) {
+    sd_buf_off = 0;
+    if (!sd_issue_write_chunk(HIST_CSV_PATH)) {
         sd_cleanup();
         set_status("SD recusou gravar CSV", true);
         return;
     }
-    sd_job = j;
     sd_op = SDOP_SAVE_CSV;
 }
 
@@ -445,14 +532,40 @@ static void start_export_txt(void)
         pos += (size_t)snprintf(sd_buf + pos, cap - pos, "\n");
     }
     sd_buf_len = (uint32_t)pos;
-    int j = lap_sd_write(EXPORT_TXT_PATH, 0u, sd_buf, sd_buf_len);
-    if (j < 0) {
+    sd_buf_off = 0;
+    if (!sd_issue_write_chunk(EXPORT_TXT_PATH)) {
         sd_cleanup();
         set_status("SD recusou gravar .TXT", true);
         return;
     }
-    sd_job = j;
     sd_op = SDOP_EXPORT_TXT;
+}
+
+static void finish_load_csv(void)
+{
+    if (sd_buf && draws) {
+        sd_buf[sd_buf_off] = '\0';
+        num_draws = 0;
+        char *p = sd_buf;
+        while (*p && num_draws < MAX_DRAWS) {
+            char *nl = find_nl(p);
+            if (nl) *nl = '\0';
+            draw_t d;
+            if (parse_csv_line(p, &d)) {
+                draws[num_draws++] = d;
+            }
+            if (!nl) break;
+            p = nl + 1;
+        }
+        sd_loaded = (num_draws > 0);
+        recompute_stats();
+        char msg[72];
+        snprintf(msg, sizeof msg, "CSV OK: %d conc (ult #%d)", num_draws, last_concurso);
+        set_status(msg, false);
+    } else {
+        set_status("Falha lendo duplasena.csv", true);
+    }
+    sd_cleanup();
 }
 
 static void step_sd(void)
@@ -470,6 +583,11 @@ static void step_sd(void)
             return;
         }
         uint32_t sz = (uint32_t)r;
+        if (sz > MAX_CSV_BYTES) {
+            sd_op = SDOP_NONE;
+            set_status("duplasena.csv > 512 KB", true);
+            return;
+        }
         sd_buf = (char *)malloc(sz + 2u);
         if (!sd_buf) {
             sd_op = SDOP_NONE;
@@ -477,65 +595,77 @@ static void step_sd(void)
             return;
         }
         sd_buf_len = sz;
-        int j = lap_sd_read(HIST_CSV_PATH, 0u, sd_buf, sz);
-        if (j < 0) {
+        sd_buf_off = 0;
+        if (!sd_issue_read_chunk()) {
             sd_cleanup();
             set_status("Erro ao ler CSV", true);
             return;
         }
-        sd_job = j;
         sd_op = SDOP_LOAD_READ;
         return;
     }
 
     if (sd_op == SDOP_LOAD_READ) {
-        if (r > 0 && sd_buf && draws) {
-            sd_buf[r] = '\0';
-            num_draws = 0;
-            char *p = sd_buf;
-            while (*p && num_draws < MAX_DRAWS) {
-                char *nl = strchr(p, '\n');
-                if (nl) *nl = '\0';
-                draw_t d;
-                if (parse_csv_line(p, &d)) {
-                    draws[num_draws++] = d;
-                }
-                if (!nl) break;
-                p = nl + 1;
-            }
-            sd_loaded = (num_draws > 0);
-            recompute_stats();
-            char msg[72];
-            snprintf(msg, sizeof msg, "CSV OK: %d conc (ult #%d)", num_draws, last_concurso);
-            set_status(msg, false);
-        } else {
+        if (r < 0) {
+            sd_cleanup();
             set_status("Falha lendo duplasena.csv", true);
+            return;
         }
-        sd_cleanup();
+        if (r > 0) {
+            uint32_t got = (uint32_t)r;
+            if (got > sd_buf_len - sd_buf_off) got = sd_buf_len - sd_buf_off;
+            sd_buf_off += got;
+            if (sd_buf_off < sd_buf_len) {
+                if (!sd_issue_read_chunk()) {
+                    sd_cleanup();
+                    set_status("Erro ao ler bloco do CSV", true);
+                }
+                return;
+            }
+        }
+        finish_load_csv();
         return;
     }
 
     if (sd_op == SDOP_SAVE_CSV) {
-        if (r >= 0) {
-            sd_loaded = true;
-            char msg[72];
-            snprintf(msg, sizeof msg, "Base salva no SD (%d conc)", num_draws);
-            set_status(msg, false);
-        } else {
+        if (r < 0) {
+            sd_cleanup();
             set_status("Erro ao gravar CSV", true);
+            return;
         }
+        sd_buf_off += sd_chunk_len;
+        if (sd_buf_off < sd_buf_len) {
+            if (!sd_issue_write_chunk(HIST_CSV_PATH)) {
+                sd_cleanup();
+                set_status("Erro ao gravar bloco CSV", true);
+            }
+            return;
+        }
+        sd_loaded = true;
+        char msg[72];
+        snprintf(msg, sizeof msg, "Base salva no SD (%d conc)", num_draws);
+        set_status(msg, false);
         sd_cleanup();
         return;
     }
 
     if (sd_op == SDOP_EXPORT_TXT) {
-        if (r >= 0) {
-            char msg[72];
-            snprintf(msg, sizeof msg, "Exportado: %d jogos -> duplasena.txt", games_cnt);
-            set_status(msg, false);
-        } else {
+        if (r < 0) {
+            sd_cleanup();
             set_status("Erro ao gravar .TXT", true);
+            return;
         }
+        sd_buf_off += sd_chunk_len;
+        if (sd_buf_off < sd_buf_len) {
+            if (!sd_issue_write_chunk(EXPORT_TXT_PATH)) {
+                sd_cleanup();
+                set_status("Erro ao gravar bloco .TXT", true);
+            }
+            return;
+        }
+        char msg[72];
+        snprintf(msg, sizeof msg, "Exportado: %d jogos -> duplasena.txt", games_cnt);
+        set_status(msg, false);
         sd_cleanup();
         return;
     }
@@ -661,7 +791,7 @@ static void run_backtest(void)
     bt_games_3plus = 0;
     bt_best = 0;
 
-    if (games_cnt <= 0 || num_draws <= 0) {
+    if (games_cnt <= 0 || num_draws <= 0 || !draws) {
         set_status("Gere jogos e tenha base CSV", true);
         return;
     }
@@ -700,7 +830,7 @@ static void save_manual_draw(void)
         set_status(msg, true);
         return;
     }
-    if (new_concurso <= 0 || num_draws >= MAX_DRAWS) {
+    if (!draws || new_concurso <= 0 || num_draws >= MAX_DRAWS) {
         set_status("Concurso invalido ou base cheia", true);
         return;
     }
@@ -736,10 +866,10 @@ static void step_dialog(void)
     if (r != 1) return;
 
     if (kind == DLG_CONC) {
-        int v = atoi(txt);
+        int v = parse_pos_int(txt);
         if (v > 0) new_concurso = v;
     } else if (kind == DLG_DATA && txt[0]) {
-        snprintf(new_data, sizeof new_data, "%s", txt);
+        snprintf(new_data, sizeof new_data, "%.15s", txt);
     } else if (kind == DLG_UNDO && val == 1 && num_draws > 0) {
         num_draws--;
         recompute_stats();
@@ -822,7 +952,11 @@ static void draw_header(int C)
     if (last_concurso > 0) snprintf(t, sizeof t, "DUPLA SENA #%d", last_concurso);
     else                   snprintf(t, sizeof t, "DUPLA SENA");
     put_clipped(1, 0, t, hdr);
-    put_clipped(C - 10, 0, "BACK=SAIR", hdr);
+
+    /* Botao SAIR sempre visivel e clicavel no canto superior direito */
+    if (C >= 18) {
+        draw_btn(C - 6, 0, 6, 1, "[SAIR]", LAP_ATTR(LAP_WHITE | LAP_BRIGHT, LAP_BLACK), ACT_EXIT, 0);
+    }
 
     const char *tabs[4] = { "ESCOLHA", "FILTROS", "JOGOS", "BASE" };
     int tw = C / 4;
@@ -847,7 +981,14 @@ static void draw_footer(int C, int R)
     if (gen_running) {
         snprintf(line, sizeof line, "GERANDO... cand:%d | volantes:%d", gen_total_cand, games_cnt);
     } else if (sd_op != SDOP_NONE) {
-        snprintf(line, sizeof line, "Acessando cartao SD...");
+        if (sd_buf_len > 0) {
+            snprintf(line, sizeof line, "SD %s... %lu/%lu KB",
+                     (sd_op == SDOP_LOAD_READ) ? "lendo" : "gravando",
+                     (unsigned long)(sd_buf_off / 1024u),
+                     (unsigned long)((sd_buf_len + 1023u) / 1024u));
+        } else {
+            snprintf(line, sizeof line, "Acessando cartao SD...");
+        }
     } else if (status_msg[0] && (int32_t)(status_until - lap_millis()) > 0) {
         snprintf(line, sizeof line, "%s", status_msg);
     } else {
@@ -900,7 +1041,7 @@ static void draw_tab_filtros(int C, int R)
     int gw = (C - 10) / 4;
     if (gw < 4) gw = 4;
     for (int i = 0; i < 4; i++) {
-        char gl[8];
+        char gl[16];
         snprintf(gl, sizeof gl, "%dPT", gvals[i]);
         bool act = (guarantee == gvals[i]);
         draw_btn(9 + i * gw, 2, gw - 1, 1, gl,
@@ -917,7 +1058,7 @@ static void draw_tab_filtros(int C, int R)
                                 : LAP_ATTR(LAP_WHITE, LAP_RED),
                  ACT_FLT_TOGGLE, i);
         put_clipped(5, y, fn[i], LAP_ATTR(LAP_WHITE | LAP_BRIGHT, LAP_BLACK));
-        char rng[16];
+        char rng[24];
         if (i == FLT_SEQ) snprintf(rng, sizeof rng, "<=%d", flt[i].hi);
         else              snprintf(rng, sizeof rng, "%d..%d", flt[i].lo, flt[i].hi);
         put_clipped(14, y, rng, LAP_ATTR(LAP_CYAN | LAP_BRIGHT, LAP_BLACK));
@@ -1021,6 +1162,9 @@ static void draw_tab_base(int C, int R)
 static void run_action(int act, int p)
 {
     switch (act) {
+    case ACT_EXIT:
+        lap_exit();
+        break;
     case ACT_TAB:
         if (p >= TAB_ESCOLHA && p <= TAB_BASE) { active_tab = p; games_scroll = 0; }
         break;
@@ -1127,7 +1271,7 @@ static void run_action(int act, int p)
         save_manual_draw();
         break;
     case ACT_UNDO_LAST:
-        if (num_draws > 0) {
+        if (num_draws > 0 && draws) {
             char q[64];
             snprintf(q, sizeof q, "Remover concurso #%d da base?", draws[num_draws - 1].concurso);
             dlg_h = lap_confirm(q);
@@ -1145,8 +1289,11 @@ static void run_action(int act, int p)
 /* ---- Callbacks LakeShark ---- */
 static void enter(void)
 {
+    lap_hold_rotation(false);
     lap_keep_awake(true);
-    draws = (draw_t *)calloc(MAX_DRAWS, sizeof(draw_t));
+    draws = (draw_t *)malloc((size_t)MAX_DRAWS * sizeof(draw_t));
+    num_draws = 0;
+    sd_loaded = false;
     memset(num_state, 0, sizeof num_state);
     memset(new_picks, 0, sizeof new_picks);
     memset(games, 0, sizeof games);
@@ -1167,6 +1314,10 @@ static void enter(void)
     bt_done = false;
     sd_op = SDOP_NONE;
     sd_job = -1;
+    sd_buf = NULL;
+    sd_buf_len = 0;
+    sd_buf_off = 0;
+    sd_chunk_len = 0;
     dlg_h = -1;
     dlg_kind = DLG_NONE;
 
@@ -1186,6 +1337,7 @@ static void leave(void)
     free(draws);
     draws = NULL;
     num_draws = 0;
+    lap_hold_rotation(false);
     lap_keep_awake(false);
 }
 
@@ -1255,7 +1407,7 @@ LAP_APP(
     .id      = "duplasena",
     .name    = "DUPLA SENA",
     .sub     = "desdobramentos e base csv",
-    .version = "1.0",
+    .version = "1.1",
     .author  = "LakeShark",
     .icon    = LAP_ICON_STAR,
     .color   = LAP_RED | LAP_BRIGHT,
