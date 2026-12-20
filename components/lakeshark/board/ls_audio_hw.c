@@ -196,6 +196,7 @@ static esp_err_t hw_init(bool speaker_only)
     /* 32-bit slots (BCK = 64*fs) ensure reliable internal PLL lock on PCM5102A
        at all sample rates (including 8/16 kHz) when SCK is tied to GND. */
     cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+    cfg.slot_cfg.ws_width = 32;
     cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
 
     err = i2s_channel_init_std_mode(s_tx, &cfg);
@@ -237,7 +238,9 @@ static esp_err_t hw_set_fs(uint32_t rate, uint32_t bits, i2s_slot_mode_t channel
                                    : I2S_DATA_BIT_WIDTH_16BIT;
         i2s_std_slot_config_t slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(width, channels);
         slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+        slot_cfg.ws_width = 32;
         slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+
         err = i2s_channel_reconfig_std_slot(s_tx, &slot_cfg);
         if (err == ESP_OK) {
             s_bits = (bits == 32 || bits == 24) ? bits : 16;
