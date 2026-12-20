@@ -8,13 +8,14 @@
 
 /* ------------------------------------------------------------- overrides */
 
-/* I2S to the ES8311.  MCLK 13 and BCK 12 match the shared default; WS and
-   DOUT do not, and inheriting them silently swaps the word-clock with the
-   data line.  vendor gpio::es8311: kWsLrck = 9, kDacData = 10, kAdcData = 11. */
-#define LS_BOARD_I2S_WS_GPIO     9
-#define LS_BOARD_I2S_DOUT_GPIO   10
+/* I2S to the PCM5102A. */
+#define LS_BOARD_I2S_WS_GPIO    26
+#define LS_BOARD_I2S_DOUT_GPIO  27
+#define LS_BOARD_I2S_BCK_GPIO   32
+#define LS_BOARD_I2S_MCLK_GPIO  -1
 
-#define LS_BOARD_I2S_DIN_GPIO    11
+#define LS_BOARD_I2S_DIN_GPIO   11
+
 
 /* The ES8311's CONTROL interface is on I2C port 2 (SDA 20 / SCL 21),
    not the port 1 the shared LS_BOARD_I2C_* default describes.  Port 1 (7/8)
