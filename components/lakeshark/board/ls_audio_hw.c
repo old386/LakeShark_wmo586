@@ -5,7 +5,464 @@
 #include "ls_board.h"
 #include "bsp_board_extra.h"
 
-#if defined(LS_BOARD_CODEC_I2C_BUS)
+#if defined(LS_BOARD_CODEC_I2C_BUS) && defined(LS_BOARD_I2S_MCLK_GPIO) && (LS_BOARD_I2S_MCLK_GPIO < 0)
+/* =========================================================================
+   Pure I2S DAC path (PCM5102A): 3-wire I2S (BCK, WS/LRCK, DOUT), no I2C
+   codec control, no MCLK (SCK tied to GND), software volume & mute.
+   Active only when MCLK is disabled (-1) on a board-native audio target,
+   leaving ES8311 boards and Waveshare BSP boards (e.g. p4-nano-nobt) intact.
+   ========================================================================= */
+#include <string.h>
+#include "esp_attr.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+extern int ls_audio_ws_gpio;
+extern int ls_audio_dout_gpio;
+
+static StaticSemaphore_t s_ctrl_lock_memory, s_tx_lock_memory;
+static SemaphoreHandle_t s_ctrl_lock, s_tx_lock;
+static unsigned s_hw_once;
+static unsigned s_data_waiters;
+#define HW_LOCK_WAIT pdMS_TO_TICKS(500)
+
+static void hw_locks_once(void)
+{
+    unsigned expected = 0;
+    if (__atomic_compare_exchange_n(&s_hw_once, &expected, 1, false,
+                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        s_ctrl_lock = xSemaphoreCreateRecursiveMutexStatic(&s_ctrl_lock_memory);
+        s_tx_lock = xSemaphoreCreateRecursiveMutexStatic(&s_tx_lock_memory);
+        __atomic_store_n(&s_hw_once, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&s_hw_once, __ATOMIC_ACQUIRE) != 2) vTaskDelay(1);
+    }
+}
+
+static bool take(SemaphoreHandle_t m)
+{
+    return m && xSemaphoreTakeRecursive(m, HW_LOCK_WAIT) == pdTRUE;
+}
+
+static bool ctrl_lock(void) { hw_locks_once(); return take(s_ctrl_lock); }
+static void ctrl_unlock(void) { xSemaphoreGiveRecursive(s_ctrl_lock); }
+
+static bool data_lock(SemaphoreHandle_t *m)
+{
+    hw_locks_once();
+    return take(*m);
+}
+
+static void data_unlock(SemaphoreHandle_t m)
+{
+    xSemaphoreGiveRecursive(m);
+    if (__atomic_load_n(&s_data_waiters, __ATOMIC_ACQUIRE)) vTaskDelay(1);
+}
+
+static bool hw_lock(void)
+{
+    if (!ctrl_lock()) return false;
+    __atomic_add_fetch(&s_data_waiters, 1, __ATOMIC_ACQ_REL);
+    bool tx = take(s_tx_lock);
+    __atomic_sub_fetch(&s_data_waiters, 1, __ATOMIC_ACQ_REL);
+    if (tx) return true;
+    ctrl_unlock();
+    return false;
+}
+
+static void hw_unlock(void)
+{
+    xSemaphoreGiveRecursive(s_tx_lock);
+    ctrl_unlock();
+}
+
+static i2s_chan_handle_t s_tx;
+static bool s_tx_enabled;
+static uint32_t s_bits = 16;
+static bool s_parked;
+static bool s_out_mute;
+static int s_soft_vol = 80;
+
+static volatile uint32_t s_tx_starved;
+static volatile int64_t s_tx_starved_first_us, s_tx_starved_last_us;
+
+static IRAM_ATTR bool on_tx_starved(i2s_chan_handle_t h, i2s_event_data_t *ev, void *ctx)
+{
+    (void)h; (void)ev; (void)ctx;
+    const int64_t now = esp_timer_get_time();
+    if (!s_tx_starved) s_tx_starved_first_us = now;
+    s_tx_starved_last_us = now;
+    s_tx_starved++;
+    return false;
+}
+
+uint32_t ls_audio_hw_starved(int64_t *first_us, int64_t *last_us)
+{
+    if (first_us) *first_us = s_tx_starved_first_us;
+    if (last_us) *last_us = s_tx_starved_last_us;
+    return s_tx_starved;
+}
+
+#if CONFIG_IDF_TARGET_ESP32P4
+#include "hal/i2s_ll.h"
+#include "esp_private/periph_ctrl.h"
+static void module_clocks(bool on)
+{
+    PERIPH_RCC_ATOMIC() {
+        if (on) {
+            i2s_ll_tx_enable_clock(&I2S0);
+        } else {
+            i2s_ll_tx_disable_clock(&I2S0);
+        }
+    }
+}
+#else
+static void module_clocks(bool on) { (void)on; }
+#endif
+
+#ifdef LS_BOARD_XL_AUDIO_PWR_EN
+#include "ls_xl9535.h"
+static void onboard_amp_off(void) { (void)ls_xl9535_out(LS_BOARD_XL_AUDIO_PWR_EN, false); }
+#else
+static void onboard_amp_off(void) {}
+#endif
+
+bool ls_audio_hw_output_is_mono(void) { return false; } /* PCM5102A is stereo */
+
+static void unpark(void)
+{
+    if (!s_parked) return;
+    module_clocks(true);
+    if (s_tx && !s_tx_enabled) {
+        if (i2s_channel_enable(s_tx) == ESP_OK) s_tx_enabled = true;
+    }
+    __atomic_store_n(&s_parked, false, __ATOMIC_RELEASE);
+}
+
+static void codec_cleanup(void)
+{
+    unpark();
+    if (s_tx) {
+        if (s_tx_enabled) {
+            i2s_channel_disable(s_tx);
+            s_tx_enabled = false;
+        }
+        i2s_del_channel(s_tx);
+        s_tx = NULL;
+    }
+}
+
+void ls_audio_hw_deinit(void)
+{
+    if (hw_lock()) {
+        codec_cleanup();
+        hw_unlock();
+    }
+}
+
+static esp_err_t hw_init(bool speaker_only)
+{
+    (void)speaker_only;
+    if (s_tx) return ESP_OK;
+
+    onboard_amp_off();
+
+    i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan.dma_desc_num = 6;
+    chan.dma_frame_num = 256;
+    chan.auto_clear_after_cb = true;
+
+    esp_err_t err = i2s_new_channel(&chan, &s_tx, NULL);
+    if (err != ESP_OK) return err;
+
+    i2s_std_config_t cfg = {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg = {
+            .mclk = I2S_GPIO_UNUSED,
+            .bclk = (gpio_num_t)LS_BOARD_I2S_BCK_GPIO,
+            .ws = (gpio_num_t)ls_audio_ws_gpio,
+            .dout = (gpio_num_t)ls_audio_dout_gpio,
+            .din = I2S_GPIO_UNUSED,
+            .invert_flags = {
+                .mclk_inv = false,
+                .bclk_inv = false,
+                .ws_inv = false,
+            },
+        },
+    };
+    /* 32-bit slots (BCK = 64*fs) ensure reliable internal PLL lock on PCM5102A
+       at all sample rates (including 8/16 kHz) when SCK is tied to GND. */
+    cfg.slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+    cfg.slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+
+    err = i2s_channel_init_std_mode(s_tx, &cfg);
+    if (err != ESP_OK) goto fail;
+
+    const i2s_event_callbacks_t tx_cbs = { .on_send_q_ovf = on_tx_starved };
+    (void)i2s_channel_register_event_callback(s_tx, &tx_cbs, NULL);
+
+    err = i2s_channel_enable(s_tx);
+    if (err != ESP_OK) goto fail;
+
+    s_tx_enabled = true;
+    s_bits = 16;
+    __atomic_store_n(&s_parked, false, __ATOMIC_RELEASE);
+    return ESP_OK;
+
+fail:
+    codec_cleanup();
+    return err;
+}
+
+static esp_err_t hw_set_fs(uint32_t rate, uint32_t bits, i2s_slot_mode_t channels)
+{
+    if (!s_tx) return ESP_ERR_INVALID_STATE;
+    if (rate == 0) return ESP_ERR_INVALID_ARG;
+    unpark();
+
+    if (s_tx_enabled) {
+        i2s_channel_disable(s_tx);
+        s_tx_enabled = false;
+    }
+
+    i2s_std_clk_config_t clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(rate);
+    esp_err_t err = i2s_channel_reconfig_std_clock(s_tx, &clk_cfg);
+
+    if (err == ESP_OK) {
+        i2s_data_bit_width_t width = (bits == 32) ? I2S_DATA_BIT_WIDTH_32BIT
+                                   : (bits == 24) ? I2S_DATA_BIT_WIDTH_24BIT
+                                   : I2S_DATA_BIT_WIDTH_16BIT;
+        i2s_std_slot_config_t slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(width, channels);
+        slot_cfg.slot_bit_width = I2S_SLOT_BIT_WIDTH_32BIT;
+        slot_cfg.slot_mask = I2S_STD_SLOT_BOTH;
+        err = i2s_channel_reconfig_std_slot(s_tx, &slot_cfg);
+        if (err == ESP_OK) {
+            s_bits = (bits == 32 || bits == 24) ? bits : 16;
+        }
+    }
+
+    esp_err_t en_err = i2s_channel_enable(s_tx);
+    if (en_err == ESP_OK) s_tx_enabled = true;
+    return (err != ESP_OK) ? err : en_err;
+}
+
+/* Protected by s_tx_lock inside ls_audio_hw_write. */
+static union {
+    int16_t s16[512];
+    int32_t s32[256];
+    uint8_t u8[1024];
+} s_scale_buf;
+
+static esp_err_t hw_write(void *data, size_t len, size_t *written, uint32_t timeout)
+{
+    if (!written) return ESP_ERR_INVALID_ARG;
+    *written = 0;
+    if (!s_tx) return ESP_ERR_INVALID_STATE;
+    if (len == 0) return ESP_OK;
+    if (!data) return ESP_ERR_INVALID_ARG;
+
+    const uint32_t tmo = timeout ? timeout : 1000;
+    const bool muted = __atomic_load_n(&s_out_mute, __ATOMIC_ACQUIRE);
+    const int vol = __atomic_load_n(&s_soft_vol, __ATOMIC_ACQUIRE);
+
+    if (!muted && vol >= 100) {
+        return i2s_channel_write(s_tx, data, len, written, tmo);
+    }
+
+    if (muted || vol <= 0) {
+        memset(s_scale_buf.u8, 0, sizeof(s_scale_buf.u8));
+        size_t off = 0;
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > sizeof(s_scale_buf.u8)) chunk = sizeof(s_scale_buf.u8);
+            size_t w = 0;
+            esp_err_t err = i2s_channel_write(s_tx, s_scale_buf.u8, chunk, &w, tmo);
+            *written += w;
+            off += w;
+            if (err != ESP_OK || w < chunk) return err;
+        }
+        return ESP_OK;
+    }
+
+    /* Smooth quadratic volume curve in Q15 (0..32768). */
+    const int32_t gain = (vol * vol * 32768 + 5000) / 10000;
+    const uint8_t *src = (const uint8_t *)data;
+    size_t off = 0;
+
+    if (s_bits == 16) {
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > sizeof(s_scale_buf.u8)) chunk = sizeof(s_scale_buf.u8);
+            chunk &= ~(size_t)1;
+            if (chunk == 0) break;
+
+            memcpy(s_scale_buf.u8, src + off, chunk);
+            const size_t n = chunk >> 1;
+            for (size_t i = 0; i < n; i++) {
+                s_scale_buf.s16[i] = (int16_t)(((int32_t)s_scale_buf.s16[i] * gain) >> 15);
+            }
+
+            size_t w = 0;
+            esp_err_t err = i2s_channel_write(s_tx, s_scale_buf.u8, chunk, &w, tmo);
+            *written += w;
+            off += w;
+            if (err != ESP_OK || w < chunk) return err;
+        }
+        return ESP_OK;
+    }
+
+    if (s_bits == 32) {
+        while (off < len) {
+            size_t chunk = len - off;
+            if (chunk > sizeof(s_scale_buf.u8)) chunk = sizeof(s_scale_buf.u8);
+            chunk &= ~(size_t)3;
+            if (chunk == 0) break;
+
+            memcpy(s_scale_buf.u8, src + off, chunk);
+            const size_t n = chunk >> 2;
+            for (size_t i = 0; i < n; i++) {
+                s_scale_buf.s32[i] = (int32_t)(((int64_t)s_scale_buf.s32[i] * gain) >> 15);
+            }
+
+            size_t w = 0;
+            esp_err_t err = i2s_channel_write(s_tx, s_scale_buf.u8, chunk, &w, tmo);
+            *written += w;
+            off += w;
+            if (err != ESP_OK || w < chunk) return err;
+        }
+        return ESP_OK;
+    }
+
+    return i2s_channel_write(s_tx, data, len, written, tmo);
+}
+
+static esp_err_t hw_volume(int volume, int *actual)
+{
+    if (!s_tx) return ESP_ERR_INVALID_STATE;
+    if (volume < 0 || volume > 100) return ESP_ERR_INVALID_ARG;
+    __atomic_store_n(&s_soft_vol, volume, __ATOMIC_RELEASE);
+    if (actual) *actual = volume;
+    return ESP_OK;
+}
+
+static esp_err_t hw_mute(bool mute)
+{
+    if (!s_tx) return ESP_ERR_INVALID_STATE;
+    __atomic_store_n(&s_out_mute, mute, __ATOMIC_RELEASE);
+    return ESP_OK;
+}
+
+esp_err_t ls_audio_hw_init(bool speaker_only)
+{
+    if (!hw_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = hw_init(speaker_only);
+    hw_unlock();
+    return err;
+}
+
+esp_err_t ls_audio_hw_set_fs(uint32_t rate, uint32_t bits, i2s_slot_mode_t channels)
+{
+    if (!hw_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = hw_set_fs(rate, bits, channels);
+    hw_unlock();
+    return err;
+}
+
+esp_err_t ls_audio_hw_park(bool park)
+{
+    if (!hw_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = ESP_OK;
+    if (!park) {
+        unpark();
+    } else if (!s_tx) {
+        err = ESP_ERR_INVALID_STATE;
+    } else if (!s_parked) {
+        if (s_tx_enabled) {
+            i2s_channel_disable(s_tx);
+            s_tx_enabled = false;
+        }
+        module_clocks(false);
+        __atomic_store_n(&s_parked, true, __ATOMIC_RELEASE);
+    }
+    hw_unlock();
+    return err;
+}
+
+bool ls_audio_hw_parked(void) { return __atomic_load_n(&s_parked, __ATOMIC_ACQUIRE); }
+
+esp_err_t ls_audio_hw_write(void *data, size_t len, size_t *written, uint32_t timeout)
+{
+    if (!data_lock(&s_tx_lock)) return ESP_ERR_TIMEOUT;
+    if (ls_audio_hw_parked()) {
+        data_unlock(s_tx_lock);
+        esp_err_t err = ls_audio_hw_park(false);
+        if (err != ESP_OK) return err;
+        if (!data_lock(&s_tx_lock)) return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t err = hw_write(data, len, written, timeout);
+    data_unlock(s_tx_lock);
+    return err;
+}
+
+bool ls_audio_hw_has_mic(void) { return false; }
+
+esp_err_t ls_audio_hw_read(void *data, size_t len, size_t *got)
+{
+    (void)data; (void)len;
+    if (got) *got = 0;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t ls_audio_hw_in_gain(float db)
+{
+    (void)db;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t ls_audio_hw_volume(int volume, int *actual)
+{
+    if (!ctrl_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = hw_volume(volume, actual);
+    ctrl_unlock();
+    return err;
+}
+
+esp_err_t ls_audio_hw_mute(bool mute)
+{
+    if (!ctrl_lock()) return ESP_ERR_TIMEOUT;
+    esp_err_t err = hw_mute(mute);
+    ctrl_unlock();
+    return err;
+}
+
+esp_err_t ls_audio_hw_reg_read(uint8_t reg, int *value)
+{
+    (void)reg; (void)value;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+esp_err_t ls_audio_hw_reinit(bool swap, int volume, bool muted)
+{
+    if (!hw_lock()) return ESP_ERR_TIMEOUT;
+    codec_cleanup();
+    if (swap) {
+        int pin = ls_audio_ws_gpio;
+        ls_audio_ws_gpio = ls_audio_dout_gpio;
+        ls_audio_dout_gpio = pin;
+    }
+    esp_err_t err = hw_init(false);
+    int actual;
+    if (err == ESP_OK) err = hw_volume(volume, &actual);
+    if (err == ESP_OK) err = hw_mute(muted);
+    if (err != ESP_OK) codec_cleanup();
+    hw_unlock();
+    return err;
+}
+
+#elif defined(LS_BOARD_CODEC_I2C_BUS)
 #include "ls_i2c.h"
 #include "esp_codec_dev_defaults.h"
 #include "esp_codec_dev.h"
@@ -150,24 +607,6 @@ static void module_clocks(bool on)
 #else
 static void module_clocks(bool on) { (void)on; }
 #endif
-/* XL9535 IO6 switches the OUT_5V audio rail: the NS4150 amplifier and the
-   RT9080 that makes the ES8311's analog 3.3 V (LilyGO lilygo_device_driver,
-   t_display_p4 SetEs8311OperatingMode).
-   The ES8311's output steps when its clocks start, muted or not, and with
-   the rail up that is a snap from the speaker: at boot, and on an unpark
-   once the clocks have been stopped for about a second. So the rail is off
-   when the clocks start after a long park, and comes on once the codec has
-   run on silence for AMP_SETTLE_MS.
-   The rail goes off AMP_OFF_AFTER_MS after the clocks stop. With the codec
-   still clocked, or right as the clocks stop, that snapped on every park;
-   0.5 s later it was still above the room (21-41 against 12-31), 1, 2 and
-   4 s later at it (17-31). At 600 ms it still snapped a couple of seconds
-   after each P25 call, by ear; 2 s is inside the quiet range. Measured with
-   the SX board's microphone beside the speaker (bench/lr151/RESULTS.md).
-   An unpark inside AMP_KEEP_MS of the park keeps the rail up (0.3-0.5 s:
-   quiet). Later, with the rail still up, the clocks starting under it
-   snapped (1.5 s: 44-74), so the rail goes off first, with the codec long
-   settled, and comes back AMP_SETTLE_MS after the clocks (10-21). */
 static bool s_amp_on = true;
 #ifdef LS_BOARD_XL_AUDIO_PWR_EN
 #include "ls_xl9535.h"
@@ -180,8 +619,6 @@ static void amp(bool on) { (void)on; }
 #define AMP_KEEP_MS      1000
 #define DAC_MUTE_MS      20
 static int64_t s_parked_at_us;
-/* The mute last asked for through ls_audio_hw_mute, restored after an unpark;
-   the DAC is held muted across every clock and amplifier change. */
 static bool s_out_mute;
 static void dac_mute(bool mute) { if (s_dev) esp_codec_dev_set_out_mute(s_dev, mute); }
 static void unpark(void)
@@ -207,7 +644,6 @@ bool ls_audio_hw_output_is_mono(void) { return true; } /* ES8311 */
 static void codec_cleanup(void)
 {
     unpark();
-    /* A close of an open device has already disabled the channels. */
     const bool disabled = s_dev && s_dev_open;
     if (s_dev) { esp_codec_dev_close(s_dev); esp_codec_dev_delete(s_dev); s_dev = NULL; }
     s_dev_open = false;
@@ -245,9 +681,6 @@ static esp_err_t hw_init(bool speaker_only)
     i2s_chan_config_t chan = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan.dma_desc_num = 6;
     chan.dma_frame_num = 256;
-    /* A buffer the DMA has sent is zeroed, so when nothing new is written -
-       music paused, a player between tracks - the codec gets silence instead
-       of the last 35 ms of audio going round and round. */
     chan.auto_clear_after_cb = true;
 
 #if LS_HAS_MIC
@@ -259,8 +692,6 @@ static esp_err_t hw_init(bool speaker_only)
     i2s_std_config_t cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
         .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
-        /* From the overridable pair, not the macros. */
-
         .gpio_cfg = {
             .mclk = LS_BOARD_I2S_MCLK_GPIO,
             .bclk = LS_BOARD_I2S_BCK_GPIO,
@@ -280,9 +711,6 @@ static esp_err_t hw_init(bool speaker_only)
     err = i2s_channel_enable(s_tx);
     if (err != ESP_OK) goto fail;
     if (s_rx) {
-        /* The same standard config drives both directions: one word clock,
-           one bit clock, two data lines. Configuring the receive channel
-           differently is how a capture ends up half a sample out. */
         err = i2s_channel_init_std_mode(s_rx, &cfg);
         if (err != ESP_OK) goto fail;
         err = i2s_channel_enable(s_rx);
@@ -292,7 +720,6 @@ static esp_err_t hw_init(bool speaker_only)
         .port = I2S_NUM_0, .tx_handle = s_tx, .rx_handle = s_rx,
     };
     s_data = audio_codec_new_i2s_data(&data_cfg);
-    /* esp_codec_dev takes the 8-bit wire address; ls_i2c takes 7 bits. */
     audio_codec_i2c_cfg_t ctrl_cfg = {
         .port = 1, .addr = LS_BOARD_CODEC_I2C_ADDR << 1, .bus_handle = bus,
     };
@@ -302,10 +729,6 @@ static esp_err_t hw_init(bool speaker_only)
     if (!s_data || !s_ctrl || !s_gpio) goto fail;
     es8311_codec_cfg_t codec_cfg = {
         .ctrl_if = s_ctrl, .gpio_if = s_gpio,
-        /* BOTH when there is a microphone to listen to, so the
-           ES8311's ADC is clocked and its input path configured. DAC-only
-           leaves the ADC asleep and a read returns silence with every layer
-           reporting success - which is the same shape of failure records for the word-clock and data pins. */
         .codec_mode = s_rx ? ESP_CODEC_DEV_WORK_MODE_BOTH
                            : ESP_CODEC_DEV_WORK_MODE_DAC,
         .pa_pin = -1, .use_mclk = true, .mclk_div = 256,
@@ -344,9 +767,6 @@ static esp_err_t hw_set_fs(uint32_t rate, uint32_t bits, i2s_slot_mode_t channel
     }
     s_dev_open = esp_codec_dev_open(s_dev, &fs) == ESP_CODEC_DEV_OK;
     if (!s_dev_open) {
-        /* A failed open can stop with the device marked open and the
-           channels in either state; close it and enable them, so the next
-           attempt starts from the same place as the first. */
         esp_codec_dev_close(s_dev);
         channels_enable();
         return ESP_FAIL;
@@ -376,8 +796,6 @@ static esp_err_t hw_read(void *data, size_t len, size_t *got)
     return ESP_OK;
 }
 
-/* Microphone gain in dB. The ES8311's PGA runs 0 to 42 dB in 6 dB steps; an
-   electret into a handheld wants most of it. */
 static esp_err_t hw_in_gain(float db)
 {
     if (!s_dev) return ESP_ERR_INVALID_STATE;
@@ -393,11 +811,6 @@ static esp_err_t hw_volume(int volume, int *actual)
     if (!s_dev) return ESP_ERR_INVALID_STATE;
     if (volume < 0 || volume > 100) return ESP_ERR_INVALID_ARG;
     if (esp_codec_dev_set_out_vol(s_dev, volume) != ESP_CODEC_DEV_OK) return ESP_FAIL;
-    /* esp_codec_dev_set_out_vol discards codec->set_vol's I2C error.
-       Verify ES8311 DAC register 0x32 before claiming the requested volume.
-       The default curve is -50..0 dB and this board's hw_gain is zero:
-       register 191 is 0 dB, matching LilyGO's SetDacVolume(191). No boost.
-       Without readback, a failed write can leave 15% audible while UI says 100. */
     int reg = -1;
     int expected = volume == 0 ? 0 : 91 + volume;
     if (!s_codec->get_reg ||
@@ -411,7 +824,7 @@ static esp_err_t hw_mute(bool mute)
 {
     if (!s_dev) return ESP_ERR_INVALID_STATE;
     s_out_mute = mute;
-    if (s_parked) return ESP_OK;   /* applied by the unpark */
+    if (s_parked) return ESP_OK;
     return esp_codec_dev_set_out_mute(s_dev, mute) == ESP_CODEC_DEV_OK ? ESP_OK : ESP_FAIL;
 }
 
@@ -445,14 +858,10 @@ esp_err_t ls_audio_hw_park(bool park)
     } else if (!s_dev) {
         err = ESP_ERR_INVALID_STATE;
     } else if (s_parked) {
-        /* Called again while parked: the rail goes off once the codec has
-           settled. */
         if (s_amp_on &&
             esp_timer_get_time() - s_parked_at_us >= AMP_OFF_AFTER_MS * 1000LL)
             amp(false);
     } else {
-        /* A microphone reader works in windows with gaps between them;
-           parking in a gap would cost it the next window's start. */
         if (s_rx && esp_timer_get_time() - s_last_read_us < PARK_AFTER_READ_US) {
             err = ESP_ERR_INVALID_STATE;
         } else {
@@ -470,8 +879,6 @@ esp_err_t ls_audio_hw_park(bool park)
 }
 bool ls_audio_hw_parked(void) { return __atomic_load_n(&s_parked, __ATOMIC_ACQUIRE); }
 
-/* Parking takes every lock, so it cannot land inside a transfer; a transfer
-   that finds the channels parked drops its lock and unparks first. */
 esp_err_t ls_audio_hw_write(void *data, size_t len, size_t *written, uint32_t timeout)
 {
     if (!data_lock(&s_tx_lock)) return ESP_ERR_TIMEOUT;
@@ -531,7 +938,6 @@ esp_err_t ls_audio_hw_reg_read(uint8_t reg, int *value)
 esp_err_t ls_audio_hw_reinit(bool swap, int volume, bool muted)
 {
     if (!hw_lock()) return ESP_ERR_TIMEOUT;
-    /* No other hardware user can enter until restoration is complete. */
     codec_cleanup();
     if (swap) { int pin = ls_audio_ws_gpio; ls_audio_ws_gpio = ls_audio_dout_gpio; ls_audio_dout_gpio = pin; }
     esp_err_t err = hw_init(false);
