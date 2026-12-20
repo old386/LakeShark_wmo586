@@ -27,21 +27,30 @@
 #define GRID_STEP  30      /* graticule, degrees  */
 #define FILL_ROWS  8       /* fill rows redone per frame */
 #define MAX_CELLS  (160 * 100)
+/* Half-degree samples of the same polygons used for hits and close views. */
+#define LAND_W 720
+#define LAND_H 360
+#define LAND_STEP 50 /* hundredths of a degree */
+#define EAST_ASIA 0x4000
+#define SHADE_SPARSE 0x10
 
 typedef struct {
     char     code[8], name[32];
-    uint8_t  level;
+    uint8_t  level, ink, shade;
+    bool     sampled;        /* has land samples (itself or, a country, its states) */
+    uint16_t country;       /* parent index + 1, or own index + 1 */
     int16_t  bb[4];          /* west south east north, deg*100 */
     uint32_t ring0;
     uint16_t nring;
     float    clat, clon;     /* centre: mean of its points, longitude as an angle */
 } region_t;
-typedef struct { uint32_t p0, n; } ring_t;
+typedef struct { uint32_t p0, n; int16_t bb[4]; } ring_t;   /* bb: west south east north */
 typedef struct { float sl, cl, sx, cx; } trig_t;   /* sin/cos lat, sin/cos lon */
 
 typedef struct {
     region_t *reg; ring_t *ring; int16_t *pt; trig_t *trig; int16_t *proj;
     uint32_t nreg, nring, npt;
+    uint16_t *land;
 } bundle_t;
 
 static bundle_t s_b;                 /* in use by the UI */
@@ -71,12 +80,19 @@ static int s_fill_row, s_fill_w, s_fill_h;
 /* Rows below s_fill_row are current; the rest still hold the last view's
    regions, drawn until redone. False: nothing worth drawing yet. */
 static bool s_fill_valid;
+static struct {
+    uint16_t *dot;
+    size_t capacity;
+    int w, h, rows, selected;
+    float lat, lon, zoom;
+    bool exact;
+} s_cover;
 static void fill_forget(void);
 
 static void bundle_free(bundle_t *b)
 {
     heap_caps_free(b->reg); heap_caps_free(b->ring); heap_caps_free(b->pt);
-    heap_caps_free(b->trig); heap_caps_free(b->proj);
+    heap_caps_free(b->trig); heap_caps_free(b->proj); heap_caps_free(b->land);
     memset(b, 0, sizeof(*b));
 }
 
@@ -109,6 +125,21 @@ static bool parse(const uint8_t *d, size_t n, bundle_t *b)
         if (b->ring[i].p0 + b->ring[i].n > np) return false;
     }
     memcpy(b->pt, p, np * 4);
+    /* Each ring's box: a point outside it gets no crossings from the ring
+       (or an even number, which leaves the parity alone), so in_region
+       skips islands and holes far from the point. */
+    for (uint32_t i = 0; i < ng; i++) {
+        ring_t *g = &b->ring[i];
+        int16_t bb[4] = { INT16_MAX, INT16_MAX, INT16_MIN, INT16_MIN };
+        for (uint32_t j = 0; j < g->n; j++) {
+            const int16_t x = b->pt[2 * (g->p0 + j)], y = b->pt[2 * (g->p0 + j) + 1];
+            if (x < bb[0]) bb[0] = x;
+            if (y < bb[1]) bb[1] = y;
+            if (x > bb[2]) bb[2] = x;
+            if (y > bb[3]) bb[3] = y;
+        }
+        memcpy(g->bb, bb, sizeof(bb));
+    }
     for (uint32_t i = 0; i < nr; i++) {
         /* Alaska's box runs -180..180 across the date line: average the
            longitude as an angle, not as a number. */
@@ -132,12 +163,141 @@ static bool parse(const uint8_t *d, size_t n, bundle_t *b)
     return true;
 }
 
+/* Rasterize by parity across all rings, including holes. Admin shapes
+   replace samples only inside their country so they cannot extend a coast. */
+static void build_land(bundle_t *b)
+{
+    b->land = ps(LAND_W * LAND_H * sizeof(*b->land));
+    if (!b->land) return;
+    for (unsigned level = 0; level <= 1; level++)
+        for (uint32_t i = 0; i < b->nreg; i++) {
+            const region_t *r = &b->reg[i];
+            if (r->level != level || !r->country) continue;
+            const int first = (r->bb[1] + 9000) / LAND_STEP;
+            const int end = (r->bb[3] + 9000) / LAND_STEP + 1;
+            const int west = (r->bb[0] + 18000) / LAND_STEP;
+            const int east = (r->bb[2] + 18000) / LAND_STEP + 1;
+            if (first < 0 || end > LAND_H + 1 || west < 0 || east > LAND_W + 1) continue;
+            for (int y = first; y < end && y < LAND_H; y++) {
+                uint8_t cross[LAND_W + 1] = {0};
+                const int lat = y * LAND_STEP - 9000 + LAND_STEP / 2;
+                for (uint32_t k = 0; k < r->nring; k++) {
+                    const ring_t *g = &b->ring[r->ring0 + k];
+                    const int16_t *p = b->pt + 2 * g->p0;
+                    for (uint32_t a = 0, z = g->n - 1; a < g->n; z = a++) {
+                        const int ya = p[2 * a + 1], yz = p[2 * z + 1];
+                        if ((ya > lat) == (yz > lat)) continue;
+                        const int xa = p[2 * a], xz = p[2 * z];
+                        const int den = yz - ya;
+                        const int64_t num = (int64_t)(xa + 18000 - LAND_STEP / 2) * den +
+                                            (int64_t)(xz - xa) * (lat - ya);
+                        /* First sample on or east of the crossing (ceil). */
+                        const int step = den * LAND_STEP;
+                        const int at = (int)(num / step + (num % step != 0 && (num > 0) == (step > 0)));
+                        if (at >= 0 && at <= LAND_W) cross[at] ^= 1;
+                    }
+                }
+                uint16_t *row = b->land + y * LAND_W;
+                bool inside = false;
+                for (int x = west; x < east && x < LAND_W; x++) {
+                    inside ^= cross[x] != 0;
+                    if (!inside) continue;
+                    if (!level || (row[x] && b->reg[(row[x] & ~EAST_ASIA) - 1].country == r->country)) {
+                        uint16_t id = (uint16_t)(i + 1);
+                        /* Split Russia at the Urals for geographic continent colours. */
+                        if (b->reg[r->country - 1].code[0] == 'R' &&
+                            b->reg[r->country - 1].code[1] == 'U' &&
+                            x * LAND_STEP - 18000 + LAND_STEP / 2 >= 5900 + (lat - 5500) / 5) id |= EAST_ASIA;
+                        row[x] = id;
+                        b->reg[i].sampled = true;
+                        b->reg[r->country - 1].sampled = true;
+                    }
+                }
+            }
+        }
+}
+
+static unsigned sample_country(const bundle_t *b, unsigned sample)
+{
+    const unsigned id = sample & ~EAST_ASIA;
+    return id ? b->reg[id - 1].country : 0;
+}
+
+/* Build the border graph from the land samples, then colour the countries
+   with the fewest shades left first. Intensity and dot density produce
+   four shades within each continent's hue. */
+static void shade_countries(bundle_t *b)
+{
+    if (!b->land || !b->nreg) return;
+    const size_t stride = (b->nreg + 7) / 8;
+    uint8_t *borders = ps(b->nreg * stride);
+    struct { uint16_t neighbors; uint8_t taken; } *country = ps(b->nreg * sizeof(*country));
+    if (!borders || !country) {
+        heap_caps_free(borders);
+        heap_caps_free(country);
+        return;
+    }
+
+    for (int y = 0; y < LAND_H; y++)
+        for (int x = 0; x < LAND_W; x++) {
+            const uint16_t *p = b->land + y * LAND_W + x;
+            const unsigned a = sample_country(b, *p);
+            if (!a) continue;
+            const unsigned neighbors[] = {
+                sample_country(b, x + 1 < LAND_W ? p[1] : p[1 - LAND_W]),
+                y + 1 < LAND_H ? sample_country(b, p[LAND_W]) : 0
+            };
+            for (unsigned k = 0; k < sizeof(neighbors) / sizeof(*neighbors); k++) {
+                const unsigned other = neighbors[k];
+                if (!other || a == other) continue;
+                const unsigned i = a - 1, j = other - 1;
+                uint8_t *edge = borders + i * stride + j / 8;
+                const uint8_t bit = 1u << (j % 8);
+                if (*edge & bit) continue;
+                *edge |= bit;
+                borders[j * stride + i / 8] |= 1u << (i % 8);
+                country[i].neighbors++;
+                country[j].neighbors++;
+            }
+        }
+
+    unsigned remaining = 0;
+    for (uint32_t i = 0; i < b->nreg; i++) {
+        if (b->reg[i].level) continue;
+        b->reg[i].shade = UINT8_MAX;
+        remaining++;
+    }
+    while (remaining--) {
+        unsigned pick = 0;
+        int most_taken = -1;
+        for (uint32_t i = 0; i < b->nreg; i++) {
+            if (b->reg[i].shade != UINT8_MAX) continue;
+            const int taken = __builtin_popcount((unsigned)country[i].taken);
+            if (taken > most_taken || (taken == most_taken && country[i].neighbors > country[pick].neighbors)) {
+                pick = i;
+                most_taken = taken;
+            }
+        }
+        const unsigned available = 0x0f & ~country[pick].taken;
+        unsigned shade = pick & 1;
+        if (available && !(available & (1u << shade))) shade = (unsigned)__builtin_ctz(available);
+        b->reg[pick].shade = (uint8_t)shade;
+        const uint8_t *row = borders + pick * stride;
+        for (uint32_t i = 0; i < b->nreg; i++)
+            if (row[i / 8] & (1u << (i % 8))) country[i].taken |= 1u << shade;
+    }
+    heap_caps_free(borders);
+    heap_caps_free(country);
+}
+
 static const char *TAG = "globe";
 static int64_t s_retry_us;
 
+static void merc_table(void);
 static void load_work(void)
 {
     (void)atomic_load_explicit(&s_next_ready, memory_order_acquire);
+    merc_table();
     struct stat st;
     if (stat(s_path, &st) != 0) { atomic_store_explicit(&s_next_ready, 3, memory_order_release); return; }
     if (s_check_shapes && st.st_size == s_check_size) { atomic_store_explicit(&s_next_ready, 4, memory_order_release); return; }
@@ -156,6 +316,19 @@ static void load_work(void)
         }
         heap_caps_free(d);
         fclose(f);
+    }
+    if (ok) {
+        for (uint32_t i = 0; i < b.nreg; i++) {
+            region_t *r = &b.reg[i];
+            if (!r->level) r->country = (uint16_t)(i + 1);
+            else for (uint32_t j = 0; j < b.nreg; j++)
+                if (!b.reg[j].level && !strncmp(b.reg[j].code, r->code, 2)) {
+                    r->country = (uint16_t)(j + 1);
+                    break;
+                }
+        }
+        build_land(&b);
+        shade_countries(&b);
     }
     if (ok) ESP_LOGI(TAG, "%u regions, %u rings, %u points", (unsigned)b.nreg, (unsigned)b.nring, (unsigned)b.npt);
     else ESP_LOGW(TAG, "%s: %s", s_path, why);
@@ -245,7 +418,7 @@ bool ls_globe_moving(void)
 /* Redo the fills from the top, still drawing the old ones meanwhile. */
 void ls_globe_refill(void) { s_fill_row = 0; s_gen++; }
 /* Forget them: they name regions of a bundle that is gone. */
-static void fill_forget(void) { s_fill_row = 0; s_fill_valid = false; }
+static void fill_forget(void) { s_fill_row = 0; s_fill_valid = false; s_cover.h = 0; }
 
 /* One step of easing toward the target: a quarter of the way each frame,
    along the short way round. */
@@ -304,6 +477,7 @@ static bool in_region(const region_t *r, float lat, float lon)
     bool in = false;
     for (uint32_t k = 0; k < r->nring; k++) {
         const ring_t *g = &s_b.ring[r->ring0 + k];
+        if (qx < g->bb[0] || qy < g->bb[1] || qx > g->bb[2] || qy > g->bb[3]) continue;
         const int16_t *p = &s_b.pt[2 * g->p0];
         for (uint32_t i = 0, j = g->n - 1; i < g->n; j = i++) {
             const int xi = p[2 * i], yi = p[2 * i + 1], xj = p[2 * j], yj = p[2 * j + 1];
@@ -311,6 +485,33 @@ static bool in_region(const region_t *r, float lat, float lon)
                 qx < (float)(xj - xi) * (qy - yi) / (float)(yj - yi) + xi) in = !in;
         }
     }
+    return in;
+}
+
+/* in_region for a whole row of points at one latitude: the edges crossing
+   it, found once, as the x at which each crosses (in_region's own
+   arithmetic). A point at qx is inside when an odd number lie right of it.
+   Returns the count, or -1 when there are more than cap. */
+static int row_crossings(const region_t *r, int16_t qy, float *xs, int cap)
+{
+    int n = 0;
+    for (uint32_t k = 0; k < r->nring; k++) {
+        const ring_t *g = &s_b.ring[r->ring0 + k];
+        if (qy < g->bb[1] || qy > g->bb[3]) continue;
+        const int16_t *p = &s_b.pt[2 * g->p0];
+        for (uint32_t i = 0, j = g->n - 1; i < g->n; j = i++) {
+            const int xi = p[2 * i], yi = p[2 * i + 1], xj = p[2 * j], yj = p[2 * j + 1];
+            if ((yi > qy) == (yj > qy)) continue;
+            if (n >= cap) return -1;
+            xs[n++] = (float)(xj - xi) * (qy - yi) / (float)(yj - yi) + xi;
+        }
+    }
+    return n;
+}
+static bool row_inside(const float *xs, int n, int16_t qx)
+{
+    bool in = false;
+    for (int i = 0; i < n; i++) if (qx < xs[i]) in = !in;
     return in;
 }
 
@@ -332,7 +533,188 @@ static void draw_ring(const ring_t *g, uint8_t attr, uint8_t prio)
     }
 }
 
-void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx, const char *selected)
+static unsigned land_sample(int row, int col)
+{
+    if (row < 0) row = 0;
+    if (row >= LAND_H) row = LAND_H - 1;
+    if (col < 0) col += LAND_W;
+    if (col >= LAND_W) col -= LAND_W;
+    return s_b.land[row * LAND_W + col];
+}
+
+/* A close view, exactly: the polygons decide only where the four land
+   samples around the dot disagree. Every dot tested against every
+   country's outline took over 200 ms a frame entering a country, and
+   the view redid it on each frame of the zoom. */
+static unsigned exact_sample(float lat, float lon, int selected)
+{
+    const float fy = (lat + 90.0f) * 2.0f - 0.5f, fx = (lon + 180.0f) * 2.0f - 0.5f;
+    const int y0 = (int)floorf(fy), x0 = (int)floorf(fx);
+    const unsigned s[4] = { land_sample(y0, x0), land_sample(y0, x0 + 1),
+                            land_sample(y0 + 1, x0), land_sample(y0 + 1, x0 + 1) };
+    const bool same = s[0] == s[1] && s[0] == s[2] && s[0] == s[3];
+    if (selected > 0) {
+        const region_t *r = &s_b.reg[selected - 1];
+        /* Inside a sampled selection the samples agree on it; a selection
+           too small for any sample is tested wherever its box reaches. */
+        if (!same || !r->sampled) {
+            if (in_region(r, lat, lon)) return (unsigned)selected;
+        }
+    }
+    if (same) return s[0];
+    unsigned tried[4];
+    int n = 0;
+    for (int k = 0; k < 4; k++) {
+        const unsigned id = s[k] & ~EAST_ASIA;
+        if (!id) continue;
+        const unsigned country = s_b.reg[id - 1].country;
+        bool seen = false;
+        for (int j = 0; j < n; j++) seen |= tried[j] == country;
+        if (seen || !country) continue;
+        tried[n++] = country;
+        if (in_region(&s_b.reg[country - 1], lat, lon)) return s[k];
+    }
+    return 0;
+}
+
+static unsigned coverage_sample(const center_t *c, float x, float y, int selected, bool exact)
+{
+    const float z2 = 1.0f - x * x - y * y;
+    if (z2 < 0.0f) return 0;
+    const float z = sqrtf(z2);
+    const float sin_lat = y * c->cl0 + z * c->sl0;
+    const float lat = asinf(fmaxf(-1.0f, fminf(1.0f, sin_lat))) * (180.0f / (float)M_PI);
+    float lon = s_lon + atan2f(x, z * c->cl0 - y * c->sl0) * (180.0f / (float)M_PI);
+    if (lon >= 180.0f) lon -= 360.0f;
+    if (lon < -180.0f) lon += 360.0f;
+    if (s_b.land && !exact) {
+        int row = (int)((lat + 90.0f) * 2.0f);
+        if (row >= LAND_H) row = LAND_H - 1;
+        int col = (int)((lon + 180.0f) * 2.0f);
+        return s_b.land[row * LAND_W + (col < LAND_W ? col : 0)];
+    }
+    if (s_b.land) return exact_sample(lat, lon, selected);
+    if (selected > 0 && in_region(&s_b.reg[selected - 1], lat, lon)) return (unsigned)selected;
+    return (unsigned)(find_region(lat, lon, 0) + 1);
+}
+
+static void sample_coverage(tui_rect a, const center_t *c, int selected)
+{
+    const size_t need = (size_t)a.w * a.h * 8;
+    if (need > s_cover.capacity) {
+        uint16_t *dots = ps(need * sizeof(*dots));
+        if (!dots) return;
+        heap_caps_free(s_cover.dot);
+        s_cover.dot = dots;
+        s_cover.capacity = need;
+        s_cover.h = 0;
+    }
+    /* Close views are exact only once the globe is still: while it eases
+       or is dragged, every frame draws the whole view from the samples. */
+    const bool exact = !s_b.land || (s_zoom >= 2.6f && !ls_globe_moving());
+    const bool changed = s_cover.w != a.w || s_cover.h != a.h || s_cover.selected != selected;
+    const bool moved = s_cover.lat != s_lat || s_cover.lon != s_lon || s_cover.zoom != s_zoom;
+    if (changed || moved || s_cover.exact != exact) {
+        if (changed) memset(s_cover.dot, 0, need * sizeof(*s_cover.dot));
+        s_cover.w = a.w; s_cover.h = a.h; s_cover.selected = selected;
+        s_cover.lat = s_lat; s_cover.lon = s_lon; s_cover.zoom = s_zoom;
+        s_cover.rows = 0; s_cover.exact = exact;
+    }
+    const int w = a.w * 2, h = a.h * 4;
+    const float dx = 1.0f / s_R, dy = 0.75f / (s_R * DOT_ASPECT);
+    /* Sampled views draw whole; exact rows go on for 8 ms a frame. */
+    const int64_t until = esp_timer_get_time() + 8000;
+    for (; s_cover.rows < h; s_cover.rows++) {
+        if (exact && s_cover.rows && (s_cover.rows & 3) == 0 && esp_timer_get_time() > until) break;
+        uint16_t *row = s_cover.dot + s_cover.rows * w;
+        const float y = (h * 0.5f - s_cover.rows - 0.5f) * dy;
+        for (int col = 0; col < w; col++)
+            row[col] = (uint16_t)coverage_sample(c, (col + 0.5f - s_cx) * dx, y, selected, exact);
+    }
+}
+
+static uint8_t coverage_ink(unsigned sample, bool world)
+{
+    const unsigned id = sample & ~EAST_ASIA;
+    if (!id) return 0;
+    const region_t *r = &s_b.reg[id - 1];
+    if (r->country) r = &s_b.reg[r->country - 1];
+    uint8_t ink = r->ink;
+    if (world) return sample & EAST_ASIA ? TUI_RED : ink;
+    if (r->shade & 1) ink |= TUI_BRIGHT;
+    if (r->shade & 2) ink |= SHADE_SPARSE;
+    return ink;
+}
+
+static unsigned cover_group(unsigned sample, bool world)
+{
+    return world ? coverage_ink(sample, true) : sample_country(&s_b, sample);
+}
+
+static void draw_coverage(tui_surface *sf, tui_rect a, const center_t *c, ls_globe_fill_fn fill,
+                          void *ctx, const char *selected, bool world)
+{
+    int pick = 0;
+    for (uint32_t i = 0; i < s_b.nreg; i++) {
+        region_t *r = &s_b.reg[i];
+        if (!r->level || !r->country) r->ink = fill ? fill(r->code, ctx) & 7 : TUI_WHITE;
+        if (selected && !strcmp(r->code, selected)) pick = (int)i + 1;
+    }
+    if (s_b.nreg && a.w * a.h <= MAX_CELLS) sample_coverage(a, c, pick);
+
+    /* Use the globe's ink canvas for the limb, and land masks above it. */
+    if (s_zoom < 1.5f && ls_ink_begin_braille(a)) {
+        ls_ink_ellipse((int)s_cx, a.h * 2, (int)s_R, (int)(s_R * DOT_ASPECT / 0.75f),
+                       TUI_ATTR(TUI_BLUE, TUI_BLACK), 1, 0);
+        ls_ink_flush(sf, tui_rect_make(0, -1, 0, 0));
+    }
+    if (s_cover.w != a.w || s_cover.h != a.h) return;
+
+    const int w = a.w * 2, h = a.h * 4;
+    const bool pick_country = pick && !s_b.reg[pick - 1].level;
+    static const uint8_t bit[4][2] = {{1, 8}, {2, 16}, {4, 32}, {64, 128}};
+    for (int row = 0; row < a.h; row++)
+        for (int col = 0; col < a.w; col++) {
+            uint8_t mask = 0, focused = 0;
+            uint8_t votes[32] = {0}, best = 0;
+            bool coast = false;
+            for (int dy = 0; dy < 4; dy++)
+                for (int dx = 0; dx < 2; dx++) {
+                    const int x = col * 2 + dx, y = row * 4 + dy;
+                    const uint16_t *p = s_cover.dot + y * w + x;
+                    const unsigned sample = *p, id = sample & ~EAST_ASIA;
+                    if (!id) continue;
+                    const uint8_t ink = coverage_ink(sample, world);
+                    const unsigned group = world ? ink : s_b.reg[id - 1].country;
+                    const unsigned right = x + 1 < w ? cover_group(p[1], world) : group;
+                    const unsigned below = y + 1 < h && y + 1 != s_cover.rows ?
+                                           cover_group(p[w], world) : group;
+                    const bool lit = id == (unsigned)pick || (pick_country && group == (unsigned)pick);
+                    /* One dot on one side: the cut never consumes a full cell. */
+                    if (!lit && ((right && right != group) || (below && below != group))) continue;
+                    const uint8_t dot = bit[dy][dx];
+                    mask |= dot;
+                    if (++votes[ink] > votes[best]) best = ink;
+                    if (lit) focused |= dot;
+                    if (world && (!right || !below || (x && !p[-1]) ||
+                                  (y && y != s_cover.rows && !p[-w]))) coast = true;
+                }
+            if (!mask) continue;
+            /* A character can show one colour. Use the most common shade. */
+            uint8_t hue = TUI_ATTR_FG(best);
+            if (coast) hue |= TUI_BRIGHT;
+            if (focused) {
+                hue = TUI_WHITE | TUI_BRIGHT;
+                mask = focused;
+            } else if ((best & SHADE_SPARSE) && mask == 0xff)
+                mask = (row + col) & 1 ? 0xbd : 0xdb;
+            ls_tui_put_glass(sf, a, a.x + col, a.y + row, (uint16_t)(0x2800 | mask),
+                             TUI_ATTR(hue, TUI_BLACK));
+        }
+}
+
+void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx,
+                   const char *selected, ls_globe_mode mode)
 {
     ls_globe_load(NULL);
     s_area = a;
@@ -343,6 +725,11 @@ void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx
     s_R = (r < rv ? r : rv) * 0.94f * s_zoom;
     s_cx = wd / 2.0f; s_cy = hd / 2.0f;
     const center_t c = center_now();
+    if (mode != LS_GLOBE_PACKS) {
+        draw_coverage(sf, a, &c, fill, ctx, selected, mode == LS_GLOBE_WORLD);
+        return;
+    }
+    const bool admin = s_zoom >= 1.8f;
 
     const bool moved = !s_proj_ok || s_plat != s_lat || s_plon != s_lon || s_pzoom != s_zoom ||
                        s_pw != a.w || s_ph != a.h;
@@ -366,7 +753,9 @@ void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx
        page flashed. Now they lag a moving view by a few frames instead. */
     if (!s_cellreg) s_cellreg = ps(MAX_CELLS * sizeof(uint16_t));
     if (s_cellreg && a.w * a.h <= MAX_CELLS && s_b.nreg) {
-        if (s_fill_w != a.w || s_fill_h != a.h) { s_fill_w = a.w; s_fill_h = a.h; fill_forget(); }
+        if (s_fill_w != a.w || s_fill_h != a.h) {
+            s_fill_w = a.w; s_fill_h = a.h; s_fill_row = 0; s_fill_valid = false;
+        }
         for (int n = 0; n < FILL_ROWS && s_fill_row < a.h; n++, s_fill_row++)
                 for (int col = 0; col < a.w; col++) {
                     float lat, lon; int reg = -1;
@@ -392,21 +781,23 @@ void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx
             float x, y;
             if (project(&c, sinf(fl), cosf(fl), sinf(fo), cosf(fo), &x, &y)) ls_ink_dot((int)x, (int)y, LS_FAINT_FG, 1);
         }
-    /* Fills: a dot texture in the state's colour, denser for what is on
-       the card, white for the selected state; borders draw over them. */
+    /* Fills: a dot texture in each region's colour, with denser selection. */
     if (s_cellreg && fill && a.w * a.h <= MAX_CELLS)
         for (int row = 0; row < (s_fill_valid ? a.h : s_fill_row) && row < a.h; row++)
             for (int col = 0; col < a.w; col++) {
                 const int reg = s_cellreg[row * a.w + col] - 1;
                 if (reg < 0) continue;
-                const uint8_t hue = fill(s_b.reg[reg].code, ctx);
+                const region_t *rg = &s_b.reg[reg];
+                const uint8_t hue = fill(rg->code, ctx);
                 if (!hue) continue;
-                const bool sel = selected && !strcmp(selected, s_b.reg[reg].code);
-                const uint8_t at = TUI_ATTR(sel ? (TUI_WHITE | TUI_BRIGHT) : (hue | TUI_BRIGHT), TUI_BLACK);
+                const bool sel = selected && !strcmp(selected, rg->code);
+                const uint8_t at = TUI_ATTR(sel ? TUI_WHITE | TUI_BRIGHT : hue | TUI_BRIGHT, TUI_BLACK);
                 const int dense = sel || hue == TUI_GREEN ? 4 : hue == TUI_YELLOW ? 3 : 2;
                 static const int8_t DX[4] = {0, 1, 1, 0}, DY[4] = {0, 1, 2, 2};
+                /* The ink canvas renders priorities above three as blocks. */
+                const int prio = sel ? 4 : 1;
                 for (int k = 0; k < dense; k++)
-                    ls_ink_dot(col * 2 + DX[(k + row) & 3], row * 3 + DY[k], at, sel ? 4 : 1);
+                    ls_ink_dot(col * 2 + DX[(k + row) & 3], row * 3 + DY[k], at, prio);
             }
     if (s_b.nreg) {
         const uint8_t country = TUI_ATTR(TUI_CYAN, TUI_BLACK);
@@ -417,9 +808,10 @@ void ls_globe_draw(tui_surface *sf, tui_rect a, ls_globe_fill_fn fill, void *ctx
             const region_t *rg = &s_b.reg[i];
             if (selected && !strcmp(selected, rg->code)) sel = (int)i;
             /* States only once they are big enough to read. */
-            if (rg->level == 1 && s_zoom < 1.8f) continue;
+            if (rg->level == 1 && !admin) continue;
+            const uint8_t at = rg->level ? state : country;
             for (uint32_t k = 0; k < rg->nring; k++)
-                draw_ring(&s_b.ring[rg->ring0 + k], rg->level ? state : country, rg->level ? 3 : 2);
+                draw_ring(&s_b.ring[rg->ring0 + k], at, rg->level ? 3 : 2);
         }
         if (sel >= 0)
             for (uint32_t k = 0; k < s_b.reg[sel].nring; k++)
@@ -474,6 +866,21 @@ static double flat_merc(double lat)
     const double r = lat * M_PI / 180.0;
     return 0.5 - log(tan(M_PI / 4 + r / 2)) / (2 * M_PI);
 }
+/* merc(lat) - 0.5 for every hundredth of a degree from -90 to 90. The
+   outline points are stored in hundredths, so the flat view looks their y up
+   instead of working log(tan()) out per point in software doubles: at z8
+   that was 458 ms of a MAP frame. Built once by the loader, off the UI. */
+#define MERC_N 18001
+static float *s_merc;
+static void merc_table(void)
+{
+    if (__atomic_load_n(&s_merc, __ATOMIC_ACQUIRE)) return;
+    float *t = heap_caps_malloc(MERC_N * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!t) return;
+    for (int i = 0; i < MERC_N; i++) t[i] = (float)(flat_merc((i - 9000) * 0.01) - 0.5);
+    __atomic_store_n(&s_merc, t, __ATOMIC_RELEASE);
+}
+
 /* World pixels to dots, relative to the view's centre, longitude wrapped to
    the copy of the world nearest it. */
 typedef struct { double cwx, cwy, world, sx, sy; int wd, hd; } flat_view_t;
@@ -485,6 +892,29 @@ static void flat_xy(const flat_view_t *v, double lat, double lon, double *x, dou
     *x = (wx - v->cwx) / v->sx + v->wd / 2.0;
     *y = (flat_merc(lat) * v->world - v->cwy) / v->sy + v->hd / 2.0;
 }
+/* flat_xy for a stored point (hundredths of a degree), in floats through
+   the table: the same place to well under a dot below z16. */
+typedef struct { const float *m; float cl, cm, kx, ky, ox, oy; } flat_fast_t;
+static void flat_fast(const flat_view_t *v, flat_fast_t *f)
+{
+    f->m = __atomic_load_n(&s_merc, __ATOMIC_ACQUIRE);
+    f->cl = (float)((v->cwx / v->world * 360.0 - 180.0) * 100.0);
+    f->cm = (float)(v->cwy / v->world - 0.5);
+    f->kx = (float)(v->world / 36000.0 / v->sx);
+    f->ky = (float)(v->world / v->sy);
+    f->ox = (float)(v->wd / 2.0);
+    f->oy = (float)(v->hd / 2.0);
+}
+static void flat_xy100(const flat_view_t *v, const flat_fast_t *f, int lat100, int lon100, double *x, double *y)
+{
+    if (!f->m) { flat_xy(v, lat100 * 0.01, lon100 * 0.01, x, y); return; }
+    if (lat100 > 9000) lat100 = 9000; else if (lat100 < -9000) lat100 = -9000;
+    float d = (float)lon100 - f->cl;
+    if (d > 18000.f) d -= 36000.f; else if (d < -18000.f) d += 36000.f;
+    *x = d * f->kx + f->ox;
+    *y = (f->m[lat100 + 9000] - f->cm) * f->ky + f->oy;
+}
+
 static double flat_step(unsigned z)
 {
     return z <= 1 ? 30 : z <= 3 ? 15 : z <= 4 ? 10 : z <= 5 ? 5 : z <= 6 ? 2 : z <= 8 ? 1 : z <= 10 ? 0.5 :
@@ -517,6 +947,7 @@ static void flat_render(tui_surface *sf, tui_rect a, const flat_view_t *v, unsig
     const int16_t vw = (int16_t)(lo0 < -180 ? -18000 : lo0 * 100), ve = (int16_t)(lo1 > 180 ? 18000 : lo1 * 100);
     const int16_t vs = (int16_t)(la0 * 100), vn = (int16_t)(la1 * 100);
     const bool wraps = lo0 < -180 || lo1 > 180;
+    flat_fast_t ff; flat_fast(v, &ff);
     for (int level = 0; level <= 1; level++)
         for (uint32_t i = 0; i < s_b.nreg; i++) {
             const region_t *r = &s_b.reg[i];
@@ -528,9 +959,11 @@ static void flat_render(tui_surface *sf, tui_rect a, const flat_view_t *v, unsig
             const uint8_t prio = f ? 4 : (uint8_t)(2 + level);
             for (uint32_t k = 0; k < r->nring; k++) {
                 const ring_t *g = &s_b.ring[r->ring0 + k];
+                /* a ring wholly outside the view has no line in it */
+                if (g->bb[3] < vs || g->bb[1] > vn || (!wraps && (g->bb[2] < vw || g->bb[0] > ve))) continue;
                 int px = 0, py = 0; bool have = false;
                 for (uint32_t j = 0; j < g->n; j++) {
-                    double x, y; flat_xy(v, s_b.pt[2 * (g->p0 + j) + 1] * 0.01, s_b.pt[2 * (g->p0 + j)] * 0.01, &x, &y);
+                    double x, y; flat_xy100(v, &ff, s_b.pt[2 * (g->p0 + j) + 1], s_b.pt[2 * (g->p0 + j)], &x, &y);
                     const int ix = (int)x, iy = (int)y;
                     if (have && abs(ix - px) > v->wd) { have = false; }   /* across the date line */
                     if (have && (ix != px || iy != py)) ls_ink_line(px, py, ix, iy, at, prio, 0);
@@ -544,16 +977,28 @@ static void flat_render(tui_surface *sf, tui_rect a, const flat_view_t *v, unsig
                 flat_xy(v, r->bb[3] * 0.01, r->bb[0] * 0.01, &x0, &y0); flat_xy(v, r->bb[1] * 0.01, r->bb[2] * 0.01, &x1, &y1);
                 const int c0 = (int)x0 / 2 < 0 ? 0 : (int)x0 / 2, c1 = (int)x1 / 2 >= a.w ? a.w - 1 : (int)x1 / 2;
                 const int r0 = (int)y0 / 4 < 0 ? 0 : (int)y0 / 4, r1 = (int)y1 / 4 >= a.h ? a.h - 1 : (int)y1 / 4;
-                for (int row = r0; row <= r1 && (r1 - r0) * (c1 - c0) < 4000; row++)
+                /* Every dot of a row is at one latitude: the region's edges
+                   are crossed once a row, not once a dot. Per dot, a whole
+                   state under a z8 view cost most of a 465 ms frame. */
+                static float xs[512];
+                for (int row = r0; row <= r1 && (r1 - r0) * (c1 - c0) < 4000; row++) {
+                    if (row % 2) continue;
+                    const double my = (v->cwy + ((row * 4 + 2) - v->hd / 2.0) * v->sy) / v->world;
+                    const float la = (float)(atan(sinh((0.5 - my) * 2 * M_PI)) * 180.0 / M_PI);
+                    const int16_t qy = (int16_t)lrintf(la * 100);
+                    if (qy < r->bb[1] || qy > r->bb[3]) continue;
+                    const int nx = row_crossings(r, qy, xs, (int)(sizeof xs / sizeof xs[0]));
                     for (int col = c0; col <= c1; col++) {
-                        if (row % 2 || (col + row) % 3) continue;
+                        if ((col + row) % 3) continue;
                         const double wx = v->cwx + ((col * 2 + 1) - v->wd / 2.0) * v->sx;
-                        const double my = (v->cwy + ((row * 4 + 2) - v->hd / 2.0) * v->sy) / v->world;
-                        const float la = (float)(atan(sinh((0.5 - my) * 2 * M_PI)) * 180.0 / M_PI);
                         float lo = (float)(wx / v->world * 360.0 - 180.0);
                         if (lo < -180) lo += 360; else if (lo > 180) lo -= 360;
-                        if (in_region(r, la, lo)) ls_ink_dot(col * 2, row * 4 + 2, TUI_ATTR(f, TUI_BLACK), 1);
+                        const int16_t qx = (int16_t)lrintf(lo * 100);
+                        const bool in = nx < 0 ? in_region(r, la, lo)
+                                      : qx >= r->bb[0] && qx <= r->bb[2] && row_inside(xs, nx, qx);
+                        if (in) ls_ink_dot(col * 2, row * 4 + 2, TUI_ATTR(f, TUI_BLACK), 1);
                     }
+                }
             }
         }
     ls_ink_flush(sf, tui_rect_make(0, -1, 0, 0));
@@ -562,12 +1007,12 @@ static void flat_render(tui_surface *sf, tui_rect a, const flat_view_t *v, unsig
         const region_t *r = &s_b.reg[i];
         const uint8_t f = fill && r->level == 1 ? fill(r->code, ctx) : 0;
         double x0, y0, x1, y1;
-        flat_xy(v, r->bb[3] * 0.01, r->bb[0] * 0.01, &x0, &y0); flat_xy(v, r->bb[1] * 0.01, r->bb[2] * 0.01, &x1, &y1);
+        flat_xy100(v, &ff, r->bb[3], r->bb[0], &x0, &y0); flat_xy100(v, &ff, r->bb[1], r->bb[2], &x1, &y1);
         const double wcells = (x1 - x0) / 2;
         const char *name = f ? (strncmp(r->code, "US-", 3) ? r->code : r->code + 3) : r->name;
         const int len = (int)strlen(name);
         if (!f && (r->level != 0 || wcells < len + 4 || r->bb[2] - r->bb[0] > 30000)) continue;
-        double cx, cy; flat_xy(v, r->clat, r->clon, &cx, &cy);
+        double cx, cy; flat_xy100(v, &ff, (int)lrintf(r->clat * 100), (int)lrintf(r->clon * 100), &cx, &cy);
         const int col = a.x + (int)cx / 2 - len / 2, row = a.y + (int)cy / 4;
         if (row < a.y || row >= a.y + a.h || col < a.x || col + len > a.x + a.w) continue;
         tui_put_str(sf, a, col, row, name, f ? TUI_ATTR(TUI_BLACK, f | TUI_BRIGHT) : TUI_ATTR(TUI_WHITE, TUI_BLACK));
@@ -612,7 +1057,10 @@ bool ls_globe_flat(tui_surface *sf, tui_rect a, double lat, double lon, unsigned
         const double world = 256.0 * ldexp(1.0, (int)z);
         const flat_view_t v = { (lon + 180.0) / 360.0 * world, flat_merc(lat) * world, world,
                                 ppx / 2.0, ppy / 4.0, a.w * 2, a.h * 4 };
+        const int64_t t0 = esp_timer_get_time();
         flat_render(sf, a, &v, z, fill, ctx);
+        const int64_t ms = (esp_timer_get_time() - t0) / 1000;
+        if (ms >= 50) ESP_LOGW(TAG, "outlines took %lld ms at z%u", (long long)ms, z);
         for (int r = 0; r < a.h; r++) memcpy(&s_flat[r * a.w], &sf->back[(a.y + r) * sf->w + a.x], (size_t)a.w * sizeof(tui_cell));
         s_flat_lat = lat; s_flat_lon = lon; s_flat_z = z; s_flat_ppx = ppx; s_flat_ppy = ppy; s_flat_gen = s_gen;
     } else
@@ -654,6 +1102,18 @@ bool ls_globe_flat_lazy(tui_surface *sf, tui_rect a, double lat, double lon, uns
         }
     }
     return true;
+}
+
+bool ls_globe_at(double lat, double lon, unsigned level, char code[8])
+{
+    for(uint32_t i=0;i<s_b.nreg;i++) {
+        const region_t *r=&s_b.reg[i];
+        if(r->level==level && in_region(r,(float)lat,(float)lon)) {
+            snprintf(code,8,"%s",r->code);
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ls_globe_nearest(double lat, double lon, ls_globe_fill_fn fill, void *ctx, char code[8], float *rlat, float *rlon,

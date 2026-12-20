@@ -226,9 +226,9 @@ static void fm_hf_configure(void)
    PSRAM state on the LR owner task. The chip hands 125k IQ16 with the dial
    at 0 Hz; a linear interpolator lifts it to hf_demod's 256k. Its images sit
    62 kHz and more from the dial, far outside hf_demod's first lowpass. The
-   chip's receive LO tunes exactly: the 128-word frequency grid is a
-   transmit-only limit (measured 12-04), so nothing here corrects for it.
-   What does put a sideband off is the crystal - about -0.23 ppm on the LR
+   125k IQ16 path uses the receive tune directly (measured 12-04).
+   The TX grid and the 250k on-chip FFT are separate measurements.
+   Another source of sideband offset is the crystal - about -0.23 ppm on the LR
    T-Display, some -211 Hz at 915 MHz - and the clarifier takes that out. */
 static EXT_RAM_BSS_ATTR hf_demod_t s_hf_lr;
 #define FM_LR_HF_CHUNK 64                       /* input pairs per pass   */
@@ -735,6 +735,8 @@ static ls_rsel_job_t fm_radio_job(void)
     if (FM.mode == FM_MODE_ACARS) return LS_RSEL_ACARS;
     return LS_RSEL_FM;
 }
+/* For radio_choice.c's per-radio gain key. */
+int lakeshark_fm_radio_job(void) { return (int)fm_radio_job(); }
 
 static ls_radio_err_t fm_radio_open(void)
 {
@@ -851,6 +853,7 @@ static void fm_lr_consume(void *ctx, const uint8_t *data, size_t bytes, bool spa
             return;
         }
         ls_rx_front_lr(&s_front, &s_head, data, bytes, now);
+        FM.hf_active = false;
         FM.iq_level = s_dsp.iq_block_peak;
         FM.audio_level = s_front.rms;
         fm_head_noise();
@@ -1216,6 +1219,10 @@ static void fm_rx_run_once(void)
                 (uint32_t)s_radio_control.effective_center_hz, FM_RTL_RATE,
                 (uint32_t)(esp_timer_get_time() / 1000));
 
+        /* The HF level is only the HF chain's: every other branch says it
+           is off, or `rx` and the HOME box kept the last SSB reading after
+           the receiver had moved on to NFM, WFM, AIS or a sweep. */
+        bool hf_block = false;
         if (FM.mode == FM_MODE_SCAN) {
             scan_step(iq, FM_IQ_BLOCK_BYTES);
             FM.iq_level = fm_iq_rms(iq, FM_IQ_BLOCK_BYTES);
@@ -1240,6 +1247,7 @@ static void fm_rx_run_once(void)
             if (na > 0) audio_write_mono(pcm, na);
         } else if (s_hf_on) {
             int na = hf_demod_u8(&s_hf, iq, FM_IQ_BLOCK_BYTES, pcm, 600);
+            hf_block = true;
             FM.hf_active = true;
             FM.hf_level_db = hf_demod_level_dbfs(&s_hf);
             FM.hf_gain_db = hf_demod_gain_db(&s_hf);
@@ -1307,6 +1315,7 @@ static void fm_rx_run_once(void)
                 FM.audio_level = sqrtf(ss / na) / 8000.0f;
             }
         }
+        if (!hf_block) FM.hf_active = false;
 
         fm_sstv_service();
         int64_t now = esp_timer_get_time();
@@ -1744,7 +1753,12 @@ LS_COLD bool lakeshark_fm_tune(int delta_hz)
 LS_COLD bool lakeshark_fm_set_freq(uint32_t hz)
 {
     fm_rx_plan_publish_begin();
-    if (FM.mode == FM_MODE_AIS && hz != AIS_CENTER_HZ) {fm_rx_plan_publish_end();return false;}
+    /* AIS keeps its one centre, but judged by the mode the receiver is
+       about to land in: FREQS asks for ACARS and then its carrier before
+       the receive task has left AIS, and refusing that tune left the lock
+       holding 162.000, so ACARS landed there. */
+    if (fm_mode_handoff_landing_mode(&s_mode_handoff, FM.mode) == FM_MODE_AIS &&
+        hz != AIS_CENTER_HZ) {fm_rx_plan_publish_end();return false;}
     if (hz < LS_HF_MIN_HZ) {fm_rx_plan_publish_end();return false;}
     /* This one used to drag the lock along to wherever it was told to go,
        which is the same as not having one. Tuning somewhere else is a

@@ -9,6 +9,8 @@
 #include "ls_lap_service.h"
 #include "ls_lap_system.h"
 #include "ls_lap_kit.h"
+#include "ls_lap_pins.h"
+#include "ls_notify.h"
 #include <stdio.h>
 #include <string.h>
 #include "ls_textpack.h"
@@ -67,6 +69,9 @@ EXT_RAM_BSS_ATTR static struct {
     tui_rect area;
 } residents[LS_LAP_CONTEXTS];
 EXT_RAM_BSS_ATTR static struct { ls_lap_info_t apps[LS_LAP_MAX_APPS]; int count; } catalog;
+/* load() (worker): the app's LAP_PINS roles the pin map does not have, for
+   the notice the UI task posts once the app is on screen. */
+static char s_pins_note[112];
 #define lap_state residents[ls_lap_context_index()]
 static unsigned foreground_slot;
 static atomic_int operations[LS_LAP_CONTEXTS];
@@ -310,6 +315,7 @@ static bool read_info(const char *path, ls_lap_info_t *a, bool verify, char *why
         goto done;
     a->has_icon_px = ls_lap_icon_read(&er, a->icon_px);
     a->group = ls_lap_group_read(&er);
+    a->saver = ls_lap_saver_read(&er);
     a->size = r.size;
     a->signature_present = present;
     a->signature_checked = verify;
@@ -322,6 +328,16 @@ done:
         fclose(f);
     heap_caps_free(mem);
     return ok;
+}
+static bool crashed_last(const ls_lap_info_t *a) {
+    const char *crashed = ls_trail_last_native();
+    return crashed && !strcmp(crashed, a->manifest.id);
+}
+/* Ask before opening: it stopped the board last time, or it has no LakeShark
+   signature and OPEN ANYWAY was never given for this install (id, version
+   and size, kept with the radio grants). */
+static bool must_confirm(const ls_lap_info_t *a) {
+    return crashed_last(a) || (!a->signature_present && !ls_lap_grant_has(a, LS_LAP_GRANT_UNSIGNED));
 }
 bool ls_lap_inspect_file(const char *path, ls_lap_info_t *out, char *why, size_t cap) {
     return out && read_info(path, out, true, why, cap);
@@ -337,8 +353,7 @@ int ls_lap_scan_file(const char *path) {
     }
     if (!read_info(path, a, false, lap_state.error, sizeof(lap_state.error)))
         goto done;
-    const char *crashed = ls_trail_last_native();
-    a->needs_confirmation = (crashed && !strcmp(crashed, a->manifest.id)) || !a->signature_present;
+    a->needs_confirmation = must_confirm(a);
     if (a->needs_confirmation)
         LS_SNPRINTF(t_ls_lap_15s_stopped_the_board, lap_state.crash, sizeof(lap_state.crash), "%.15s stopped the board", a->manifest.name);
     const ls_lap_info_t *other = ls_lap_by_id(a->manifest.id);
@@ -366,8 +381,7 @@ static int refresh_file(const char *path) {
         return -1;
     int rc = -1;
     if (read_info(path, a, false, lap_state.error, sizeof(lap_state.error))) {
-        const char *crashed = ls_trail_last_native();
-        a->needs_confirmation = (crashed && !strcmp(crashed, a->manifest.id)) || !a->signature_present;
+        a->needs_confirmation = must_confirm(a);
         const ls_lap_info_t *other = ls_lap_by_id(a->manifest.id);
         if (other && other->installed && !strcmp(other->path, path))
             rc = register_info(a);
@@ -753,6 +767,12 @@ static bool load(void) {
         LS_SNPUTS(t_ls_lap_app_manifest_changed_since, lap_state.work_error, sizeof(lap_state.work_error), "app manifest changed since scan");
         goto done;
     }
+    {
+        char roles[sizeof(((lap_pins_t *)0)->roles) + 1];
+        const ls_lap_reader_t er = {memory_read, (void *)data, elf_size};
+        s_pins_note[0] = 0;
+        if (ls_lap_pins_read(&er, roles)) ls_lap_pins_note(roles, s_pins_note, sizeof(s_pins_note));
+    }
     link_lock();
     elf_set_symbol_resolver(ls_lap_resolve);
     const int link_rc = esp_elf_init(&lap_state.elf) ? -1 : relocate_internal(&lap_state.elf, data, lap_state.work_error,
@@ -955,13 +975,29 @@ bool ls_lap_confirm(const char *id) {
     for (int i = 0; i < catalog.count; i++)
         if (id && !strcmp(id, catalog.apps[i].manifest.id)) {
             catalog.apps[i].needs_confirmation = false;
-            ls_lap_grant_set(&catalog.apps[i], catalog.apps[i].manifest.flags);
+            ls_lap_grant_set(&catalog.apps[i], (uint8_t)(catalog.apps[i].manifest.flags |
+                             (catalog.apps[i].signature_present ? 0 : LS_LAP_GRANT_UNSIGNED)));
             if (lap_state.visible && lap_state.desired == i && lap_state.status.needs_confirmation) {
                 lap_state.status.state = LS_LAP_IDLE;
                 lap_state.status.needs_confirmation = false;
             }
             return true;
         }
+    return false;
+}
+/* The screensaver opens with nobody there to answer a question. A saver that
+   would ask is not opened, except the first time the chosen one opens: picking
+   it in SETTINGS was the yes, kept for that install only. A different file
+   under the same id, a crash last time, or network access still ask. */
+bool ls_lap_unattended_ok(const char *id) {
+    for (int i = 0; id && i < catalog.count; i++) {
+        ls_lap_info_t *a = &catalog.apps[i];
+        if (strcmp(id, a->manifest.id)) continue;
+        if (!a->installed || crashed_last(a) || (a->manifest.flags & LAP_CAP_NETWORK)) return false;
+        if (!a->needs_confirmation && ls_lap_grant_has(a, a->manifest.flags)) return true;
+        if (ls_lap_grant_known(id)) return false;
+        return ls_lap_confirm(id);
+    }
     return false;
 }
 static void poll_selected(void) {
@@ -1086,6 +1122,15 @@ static void poll_selected(void) {
         }
         lap_state.status.state = LS_LAP_RUNNING;
         lap_state.entered = true;
+        if (s_pins_note[0]) {
+            ls_notice_t n = {.hue = TUI_YELLOW, .accent = TUI_YELLOW, .steady = true, .quiet = true, .screen = -1};
+            snprintf(n.title, sizeof(n.title), "%.15s PINS", lap_state.app->name);
+            snprintf(n.body, sizeof(n.body), "%s", s_pins_note);
+            const ls_app_t *pins = ls_app_by_id("pins");
+            if (pins && pins->screen) n.screen = ls_tui_screen_index_of(pins->screen);
+            ls_notify_post_hold(&n, 8);
+            s_pins_note[0] = 0;
+        }
         s_entered_ms = (uint32_t)(esp_timer_get_time() / 1000);
         static const char *const RADIOS[] = {"FM", "P25", "ADS-B", "REC"};
         if (memchr(lap_state.app->radio, 0, sizeof(lap_state.app->radio)))
@@ -1296,6 +1341,10 @@ bool ls_lap_confirm(const char *id) {
     return false;
 }
 bool ls_lap_is_open(const char *id) {
+    (void)id;
+    return false;
+}
+bool ls_lap_unattended_ok(const char *id) {
     (void)id;
     return false;
 }

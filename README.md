@@ -17,7 +17,8 @@
   &nbsp;·&nbsp;
   <strong><a href="https://discord.gg/R9sUumpwa">Discord</a></strong>
 </p>
-
+<p align="center">
+  <strong><a href="https://github.com/SAMS0N1TE/esp32p4-xash3d">Try Half-Life GoldSrc on your ESP32-P4!</a></strong>
 <p align="center">
   <img src="assets/lakeshark-divider.png" alt="" width="900">
 </p>
@@ -30,7 +31,7 @@
   <tr>
     <td width="50%" align="center" valign="top">
       <a href="https://terminalbay.com/?m=lakeshark&board=tdp4"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices/tdp4-paper-20261211.png"><img src="docs/screenshots/devices/tdp4-ink-20261211.png" width="100%" alt="LILYGO T-Display-P4"></picture></a>
-      <br><a href="https://terminalbay.com/?m=lakeshark&board=tdp4"><strong>LILYGO T-Display-P4</strong></a>
+      <br><a href="https://terminalbay.com/?m=lakeshark&board=tdp4"><strong>LILYGO T-Display-P4</strong></a><br>3.5.4 stable
     </td>
     <td width="50%" align="center" valign="top">
       <a href="https://terminalbay.com/?m=lakeshark&board=tbeamnode"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices/tbeam-1w2-line-dark-20261211.png"><img src="docs/screenshots/devices/tbeam-1w2-line-20261211.png" width="100%" alt="LILYGO T-Beam 1W2, front and back"></picture></a>
@@ -49,7 +50,7 @@
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
-      <a href="https://terminalbay.com/?m=lakeshark&board=p4devkit"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices/nano-paper-20261211.png"><img src="docs/screenshots/devices/nano-ink-20261211.png" width="100%" alt="Waveshare ESP32-P4-Module-DEV-KIT"></picture></a>
+      <a href="https://terminalbay.com/?m=lakeshark&board=p4devkit"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/devices/devkit-paper-20261213.png"><img src="docs/screenshots/devices/devkit-ink-20261213.png" width="100%" alt="Waveshare ESP32-P4-Module-DEV-KIT"></picture></a>
       <br><a href="https://terminalbay.com/?m=lakeshark&board=p4devkit"><strong>Waveshare ESP32-P4-Module-DEV-KIT</strong></a>
     </td>
     <td width="50%" align="center" valign="top">
@@ -151,8 +152,11 @@ screen, mouse and keyboard over one USB cable.</p>
 
 <h2 align="center">What's New</h2>
 
+<p align="center"><strong>3.5.4:</strong> SUB-GHZ works on boards without an SD card · MAP and SUPREME T. open faster · Apps open without freezing the screen · Safer C6 radio updates</p>
+<p align="center"><strong>3.5.3:</strong> Screensavers in SETTINGS &gt; DISPLAY, with a start time and a preview · RF Biome blooms grow and fold smoothly with their vines · RF Biome apps from Studio work as screensavers</p>
+<p align="center"><strong>3.5.1:</strong> Clearer reception for meters, 433 and 315 MHz devices and pager text · Steadier HackRF in AIS and RF SURVEY · NODE 1.3 shows live jobs and WATCH alerts · PINS and BLE Explorer · Quicker SUB-GHZ, COMPASS, FOX HUNT and DRONES · TILES browses the globe</p>
 <p align="center"><strong>3.5:</strong> One inbox for MeshCore and Meshtastic · One node table on MAP · BRIDGE between the two meshes · RTL_TCP network SDR · VDL2 in ACARS and NXDN · WHAT IS THAT shows its reasons</p>
-<p align="center"><strong>New device, experimental:</strong> <a href="docs/devices/t-beam-1w2-node.md">LakeShark Node 0.11.0</a> on the LILYGO T-Beam 1W2 · Apps on the SD card that open instantly · Split-flap CLOCK, GPS sky, LORA SNIFF, SWEEP and POCSAG</p>
+<p align="center"><strong>New device, experimental:</strong> <a href="docs/devices/t-beam-1w2-node.md">LakeShark Node</a> on the LILYGO T-Beam 1W2 · Apps on the SD card that open instantly · Split-flap CLOCK, GPS sky, LORA SNIFF, SWEEP and POCSAG</p>
 <p align="center"><strong>3.4:</strong> DISSECT takes a radio burst apart, shows its bits and sends it back · RECEIVER with SSB, CW and AM on every radio · HOME groups and folders · exFAT cards · Steadier LR2021 and USB SDR capture</p>
 
 <details>

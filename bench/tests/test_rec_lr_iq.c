@@ -59,6 +59,8 @@ void lr_wf_get_stats(lr_wf_stats *out) { *out=(lr_wf_stats){0}; }
 void lr_wf_stop_stats(lr_wf_stats *out) { *out=(lr_wf_stats){0}; }
 static portMUX_TYPE s_lock=portMUX_INITIALIZER_UNLOCKED;
 static bool s_iq_busy,s_iq_pending,s_watch_waiting,s_scan_busy,s_learn_busy,s_replay_busy;
+static bool s_watch_detached;
+static uint32_t s_retune_hz;
 /* rec_watch_runtime.c's SETTINGS choice: false, the recording is replayed as heard. */
 static volatile bool s_replay_clean;
 static uint32_t s_scan_min,s_learn_secs,s_replay_id;
@@ -80,11 +82,13 @@ static int clean_fsk_packets(fsk_pkt_t *pkt,int found){(void)pkt;(void)found;ret
 #endif
 static void replay_stage(const char *text){(void)text;}
 static void air_edges(bool tx,uint8_t kind,uint32_t hz,int dbm,uint32_t dev_hz,
-                      const int32_t *edge,int n,const char *what)
-{(void)tx;(void)kind;(void)hz;(void)dbm;(void)dev_hz;(void)edge;(void)n;(void)what;}
+                      const int32_t *edge,int n,int64_t stamp)
+{(void)tx;(void)kind;(void)hz;(void)dbm;(void)dev_hz;(void)edge;(void)n;(void)stamp;}
 static void send_fsk_packets(const char *what,uint32_t freq_hz,uint32_t deviation_hz,
                              const fsk_pkt_t *pkt,int n,int dbm,char *result,size_t len)
 {(void)what;(void)freq_hz;(void)deviation_hz;(void)pkt;(void)n;(void)dbm;if(len)result[0]=0;}
+/* The worker runs the request inline here: nothing to wake. */
+static void worker_wake(void){}
 #include "../../components/lakeshark/apps/rec/rec_lr_iq_runtime.inc"
 #undef lr20xx_stream_source2_active
 #undef vTaskDelay
@@ -134,7 +138,7 @@ LS_CASE(lriq_sidecar_and_tx_gate)
     LS_CHECK(!strcmp(out.radio,"LR2021"));LS_EQ_UINT(out.sample_rate,125000);LS_EQ_UINT(out.freq_hz,433920000);
     LS_CHECK(!subghz_tx_radio_refusal(433920000,10));
     LS_CHECK(!subghz_tx_radio_refusal(406050000,0));   /* no band carve-out */
-    LS_CHECK(subghz_tx_radio_refusal(1500000000,0));
+    LS_CHECK(subghz_tx_radio_refusal(0,0));
     LS_CHECK(subghz_tx_radio_refusal(433920000,11));
 }
 
@@ -420,8 +424,8 @@ LS_CASE(lriq_diagnostics_info_and_shared_tx_gates)
     LS_CHECK(strstr(result,"antenna switch to internal failed"));LS_EQ_UINT(fk.tx_starts,0);
     antenna_allowed=true;stream_active=true;iq_diagnostic(result,sizeof(result));
     LS_CHECK(strstr(result,"radio busy"));LS_EQ_UINT(fk.tx_starts,0);
-    stream_active=false;s_iq_hz=150000000;iq_diagnostic(result,sizeof(result));
-    LS_CHECK(strstr(result,"Replay refused:"));LS_EQ_UINT(fk.tx_starts,0);
+    stream_active=false;s_iq_hz=1500000000;iq_diagnostic(result,sizeof(result));
+    LS_CHECK(strstr(result,"frequency outside LF TX band"));LS_EQ_UINT(fk.tx_starts,0);
     s_iq_hz=433920000;iq_diagnostic(result,sizeof(result));
     LS_CHECK(strstr(result,"Sent LR2021 I/Q once: 231979 us, -9 dBm"));
     LS_EQ_UINT(fk.tx_starts,1);LS_CHECK(!lease);runtime_cleanup();
@@ -538,6 +542,21 @@ LS_CASE(lriq_burst_fsk_keeps_iq_and_fast_filter)
     for(size_t j=1200;j<bytes/2;j++)if((int8_t)tx[2*j+1]>10)quadrature++;
     LS_CHECK(quadrature>100);
 }
+LS_CASE(lriq_record_can_queue_behind_a_read_stop_only)
+{
+    runtime_fresh();
+    s_iq_busy=s_iq_pending=false;
+    s_watch_waiting=true;
+    LS_CHECK(!rec_watch_iq_record(433920000));
+    s_watch_detached=true;s_retune_hz=915000000;
+    LS_CHECK(!rec_watch_iq_record(433920000));
+    s_retune_hz=0;
+    LS_CHECK(rec_watch_iq_record(433920000));
+    LS_CHECK(s_iq_pending && s_iq_busy);
+    s_watch_waiting=s_watch_detached=s_iq_busy=s_iq_pending=false;
+    runtime_cleanup();
+}
+
 LS_CASE(lriq_default_and_selectable_rates_and_status)
 {
     LS_EQ_UINT(REC_LR_IQ_TX_RATE,19200);

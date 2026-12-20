@@ -721,10 +721,12 @@ bool settings_set_p25_cqpsk(const p25_cqpsk_config_t *config)
            sput_u64("p25_cqloop", packed);
 }
 
+/* Per radio (radio_choice.h): the RTL's key is the one every app always
+   had; the HackRF's starts empty, so the app's default applies there. */
 int settings_get_gain(const app_t *a)
 {
     if (!s_nvs_ok || !a) return a ? a->default_gain : 0;
-    char k[16]; mk_key(k, sizeof(k), a->name, "gain");
+    char k[16]; mk_key(k, sizeof(k), a->name, ls_rsel_gain_field(a->name));
     int32_t v = 0;
     if (nvs_get_i32(s_nvs, k, &v) == ESP_OK && settings_gain_valid(a->name, v)) return (int)v;
     return a->default_gain;
@@ -733,7 +735,7 @@ int settings_get_gain(const app_t *a)
 void settings_set_gain(const app_t *a, int tenths)
 {
     if (!s_nvs_ok || !a) return;
-    char k[16]; mk_key(k, sizeof(k), a->name, "gain");
+    char k[16]; mk_key(k, sizeof(k), a->name, ls_rsel_gain_field(a->name));
     sput_i32(k, (int32_t)tenths);
 }
 
@@ -1020,6 +1022,30 @@ void settings_set_screen_off(int seconds)
 {
     if (!s_nvs_ok) return;
     sput_u32("scr_off", (uint32_t)(seconds < 0 ? 0 : seconds > 600 ? 600 : seconds));
+}
+uint32_t settings_get_saver(void)
+{
+    uint32_t v = 0;
+    if (!s_nvs_ok || nvs_get_u32(s_nvs, "saver", &v) != ESP_OK) return 0;
+    return v;
+}
+void settings_set_saver(uint32_t id_hash)
+{
+    if (!s_nvs_ok) return;
+    sput_u32("saver", id_hash);
+}
+#define SAVER_AFTER_DEFAULT 300
+int settings_get_saver_after(void)
+{
+    uint32_t v = 0;
+    if (!s_nvs_ok || nvs_get_u32(s_nvs, "saver_s", &v) != ESP_OK || v < 15 || v > 3600)
+        return SAVER_AFTER_DEFAULT;
+    return (int)v;
+}
+void settings_set_saver_after(int seconds)
+{
+    if (!s_nvs_ok) return;
+    sput_u32("saver_s", (uint32_t)(seconds < 15 ? 15 : seconds > 3600 ? 3600 : seconds));
 }
 /* The screen lock: its options, and a salted hash of the PIN - never the
    PIN itself (ls_lock.c). hash 0 is no PIN. */

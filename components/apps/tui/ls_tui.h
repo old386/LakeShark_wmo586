@@ -26,6 +26,9 @@ tui_surface *ls_tui_surface(void);
 /* Grid size in cells, and the cell size in pixels. */
 void ls_tui_geometry(int *cols, int *rows, int *cell_w, int *cell_h);
 
+/* Draw the desktop pointer over the current frame at this cell. */
+void ls_tui_pointer_overlay(int col, int row);
+
 /* Diff back against front, blit the cells that differ, copy back to front.
    Returns the number of cells actually redrawn, which is the number that
    matters: it is what separates this from a full repaint. */
@@ -198,6 +201,10 @@ uint32_t ls_tui_max_cost_take(void);
 void ls_tui_peak_cost(uint32_t *us, int *cells, uint32_t *sync_us, uint32_t *ramps);
 
 void ls_tui_dump(void);
+/* Copy between frames. The console prints the copy and frees it. */
+typedef struct ls_tui_shot ls_tui_shot_t;
+ls_tui_shot_t *ls_tui_shot_copy(void);
+void ls_tui_shot_print(const ls_tui_shot_t *shot);
 void ls_tui_remote_geometry(void);
 
 /* ---------------------------------------------------- borrowed pixels -- */

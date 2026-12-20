@@ -116,9 +116,6 @@ static const char *TAG = "ota";
 #define BOARD_NAME    "T-Display-P4"
 #endif
 #define DEFAULT_URL   "https://" LS_OTA_HOST_PRIMARY OTA_DIR "stable.txt"
-/* Development builds keep the board on the dev channel: saved, so a trip to
-   the public stable build (which has no channel picker) can come back here
-   from stable's own UPDATE page. */
 #define DEV_URL       "https://" LS_OTA_HOST_PRIMARY OTA_DIR "dev.txt"
 /* The default until 2026-10: a board that saved it keeps the default, not the URL. */
 #define OLD_DEFAULT_URL "https://" LS_OTA_HOST_FALLBACK OTA_DIR "stable.txt"
@@ -149,11 +146,10 @@ static char             s_reason[48];
 static ls_ota_manifest_t s_man;            /* from the last good check */
 static ls_ota_verdict_t s_verdict;
 static bool             s_nothing;         /* the last check found no manifest on the server */
-static char             s_url[200] = DEV_URL;
+static char             s_url[200] = DEFAULT_URL;
 /* CHANNEL on the UPDATE page: the next check and install read the public
    stable channel once, and may go to an older build. The saved URL stays. */
 static volatile bool    s_stable_once;
-static esp_err_t url_save(void *ctx);
 static char             s_failed[32];      /* the build that last rolled back, or "" */
 static unsigned         s_stack_left;      /* the last job's unused stack, for sizing */
 static volatile bool    s_bg;              /* a background check is running: silent, state untouched */
@@ -189,19 +185,17 @@ static void fail(const char *why)
 
 /* ---------------------------------------------------------------- the URL */
 
-static esp_err_t url_load(void *ctx)
+enum { STABLE_MOVE_PENDING = 1, STABLE_MOVE_DONE };
+#define STABLE_MOVE_KEY "stable351"
+
+static bool url_load(void)
 {
-    (void)ctx;
     nvs_handle_t h;
+    if (nvs_open("ls_ota", NVS_READWRITE, &h) != ESP_OK) return false;
     char buf[sizeof(s_url)];
     size_t n = sizeof(buf);
-    if (nvs_open("ls_ota", NVS_READONLY, &h) != ESP_OK) {
-        url_save((void *)DEV_URL);          /* first boot of a dev build: keep it on dev */
-        return ESP_OK;
-    }
-    bool saved = false;
-    if (nvs_get_str(h, "url", buf, &n) == ESP_OK && !strncmp(buf, "https://", 8)) {
-        saved = true;
+    const bool saved = nvs_get_str(h, "url", buf, &n) == ESP_OK && !strncmp(buf, "https://", 8);
+    if (saved) {
         char moved[sizeof(s_url)];
         if (ls_ota_url_to_edition(buf, OTA_DIR, moved, sizeof(moved)))
             snprintf(buf, sizeof(buf), "%s", moved);
@@ -209,9 +203,23 @@ static esp_err_t url_load(void *ctx)
     }
     n = sizeof(s_announced);
     if (nvs_get_str(h, "seen", s_announced, &n) != ESP_OK) s_announced[0] = 0;
+
+    uint8_t state = 0;
+    esp_err_t e = nvs_get_u8(h, STABLE_MOVE_KEY, &state);
+    const char *stable = ls_ota_stable_migration(saved ? buf : NULL, state == STABLE_MOVE_DONE, DEFAULT_URL);
+    bool moved = false;
+    if ((e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND)
+            && (stable || (state == STABLE_MOVE_PENDING && saved && !strcmp(buf, DEFAULT_URL)))) {
+        /* A reboot between the URL and flag writes can finish the move. */
+        e = nvs_set_u8(h, STABLE_MOVE_KEY, STABLE_MOVE_PENDING);
+        if (e == ESP_OK && stable) e = nvs_set_str(h, "url", stable);
+        if (e == ESP_OK) e = nvs_set_u8(h, STABLE_MOVE_KEY, STABLE_MOVE_DONE);
+        if (e == ESP_OK) e = nvs_commit(h);
+        moved = e == ESP_OK;
+        if (moved) snprintf(s_url, sizeof(s_url), "%s", DEFAULT_URL);
+    }
     nvs_close(h);
-    if (!saved) url_save((void *)DEV_URL);
-    return ESP_OK;
+    return moved;
 }
 
 /* The build last raised as a pop-up, so a reboot does not raise it again. */
@@ -268,8 +276,12 @@ static esp_err_t url_save(void *ctx)
     nvs_handle_t h;
     esp_err_t e = nvs_open("ls_ota", NVS_READWRITE, &h);
     if (e != ESP_OK) return e;
-    e = u ? nvs_set_str(h, "url", u) : nvs_erase_key(h, "url");
-    if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;
+    /* An explicit channel choice on this firmware supersedes the boot move. */
+    e = nvs_set_u8(h, STABLE_MOVE_KEY, STABLE_MOVE_DONE);
+    if (e == ESP_OK) {
+        e = u ? nvs_set_str(h, "url", u) : nvs_erase_key(h, "url");
+        if (e == ESP_ERR_NVS_NOT_FOUND) e = ESP_OK;
+    }
     if (e == ESP_OK) e = nvs_commit(h);
     nvs_close(h);
     return e;
@@ -628,11 +640,81 @@ typedef struct {
     size_t                 len;
 } slot_job_t;
 
+/* Native guests get a trial boot. The module contract requires them to
+   leave the trial unconfirmed so reset returns to LakeShark. */
+static bool native_guest(const esp_app_desc_t *d)
+{
+    if (!strncmp(d->project_name, "lakeshark_hl_tdp4", sizeof(d->project_name))) return true;
+    if (strncmp(d->project_name, "lsmod_", 6)) return false;
+    size_t n = strnlen(d->project_name, sizeof(d->project_name));
+    if (n < 7 || n > 21) return false;
+    for (size_t i = 6; i < n; i++) {
+        char c = d->project_name[i];
+        if ((c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_') return false;
+    }
+    return true;
+}
+
+#if LS_HAS_NATIVE_GUESTS
+/* Two 0x5c0000 slots: the only table MODULES manages. On the original table
+   a Wi-Fi update replaces whatever is in slot 2, as it always has. */
+static bool slots_expanded(void)
+{
+    const esp_partition_t *a = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_0, NULL);
+    const esp_partition_t *b = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, NULL);
+    return a && b && a->address == 0x10000 && a->size == 0x5c0000 &&
+           b->address == 0x5d0000 && b->size == 0x5c0000;
+}
+
+/* A slot holds an app once its first byte is the image magic and it carries
+   an app description. The module writer programs that byte last, so a cut
+   install reads as an empty slot, and bytes an older layout left behind are
+   no app either. A flash read error is returned, never read as empty. */
+static esp_err_t slot_app(const esp_partition_t *p, esp_app_desc_t *d, bool *app)
+{
+    uint8_t magic = 0xff;
+    *app = false;
+    esp_err_t e = esp_partition_read(p, 0, &magic, 1);
+    if (e != ESP_OK || magic != 0xe9) return e;
+    e = esp_ota_get_partition_description(p, d);
+    if (e == ESP_ERR_NOT_FOUND) return ESP_OK;
+    *app = e == ESP_OK;
+    return e;
+}
+
+static bool slot_guest(const esp_partition_t *p, esp_app_desc_t *d)
+{
+    bool app;
+    return slot_app(p, d, &app) == ESP_OK && app && native_guest(d);
+}
+
+/* Home is settled when its boot record says VALID, or when there is no
+   record at all: a fresh install boots ota_0 by default, on no trial. */
+static bool home_settled(const esp_partition_t *home)
+{
+    esp_ota_img_states_t state;
+    const esp_err_t e = esp_ota_get_state_partition(home, &state);
+    return e == ESP_OK ? state == ESP_OTA_IMG_VALID : e == ESP_ERR_NOT_FOUND;
+}
+#endif
+
 static esp_err_t slot_begin(void *ctx)
 {
     slot_job_t *j = ctx;
     j->part = esp_ota_get_next_update_partition(NULL);
     if (!j->part) return ESP_ERR_NOT_FOUND;
+    if (s_man.size > j->part->size) return ESP_ERR_INVALID_SIZE;
+#if LS_HAS_NATIVE_GUESTS
+    /* The launcher and the updater share ota_1. Never erase the user's
+       engine as a side effect of a Wi-Fi firmware update. */
+    esp_app_desc_t next;
+    bool app;
+    if (slots_expanded()) {
+        const esp_err_t e = slot_app(j->part, &next, &app);
+        if (e != ESP_OK) return e;
+        if (app && native_guest(&next)) return ESP_ERR_NOT_ALLOWED;
+    }
+#endif
     return esp_ota_begin(j->part, OTA_WITH_SEQUENTIAL_WRITES, &j->h);
 }
 
@@ -677,13 +759,14 @@ static const char *download(const char *url, slot_job_t *out, bool *network)
 
     slot_job_t j = { 0 };
     esp_err_t e = ls_nvs_run(slot_begin, &j, 0);
-    if (e != ESP_OK || s_man.size > j.part->size) {
-        if (e == ESP_OK) ls_nvs_run(slot_abort, &j, 0);
+    if (e != ESP_OK) {
         free(buf);
         shut(c);
         *network = false;
         return e == ESP_ERR_NOT_FOUND ? "no update slot: install once by USB"
-             : e != ESP_OK ? "could not open the slot" : "image too big for the slot";
+             : e == ESP_ERR_NOT_ALLOWED ? "Slot 2 pinned: park in MODULES"
+             : e == ESP_ERR_INVALID_SIZE ? "image too big for the slot"
+             : "could not open the slot";
     }
 
     s_percent = 0;
@@ -915,6 +998,11 @@ static bool ota_notice(ls_notice_t *out)
 static esp_err_t mark_valid(void *ctx)
 {
     (void)ctx;
+    /* IDF keeps the selected boot record, not the running one. Once a game
+       is chosen for the next boot, confirming here would keep the game. */
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    if (!run || !boot || run->address != boot->address) return ESP_ERR_INVALID_STATE;
     return esp_ota_mark_app_valid_cancel_rollback();
 }
 
@@ -948,14 +1036,15 @@ static void valid_timer(void *arg)
 
 static esp_err_t boot_state(void *ctx)
 {
-    url_load(NULL);
+    const bool moved = url_load();
     notes_take();
     esp_ota_img_states_t st;
     const esp_partition_t *run = esp_ota_get_running_partition();
     *(bool *)ctx = run && esp_ota_get_state_partition(run, &st) == ESP_OK
                    && st == ESP_OTA_IMG_PENDING_VERIFY;
-    if (*(bool *)ctx && !s_note_pending && LS_BUILD_NOTES[0]) {
-        snprintf(s_note, sizeof(s_note), "%s", LS_BUILD_NOTES);
+    if (moved || (*(bool *)ctx && !s_note_pending && LS_BUILD_NOTES[0])) {
+        snprintf(s_note, sizeof(s_note), "%s",
+                 moved ? "Now on stable. To go back, run ota url dev in the USB console." : LS_BUILD_NOTES);
         s_note_title = "UPDATED";
         __atomic_store_n(&s_note_pending, true, __ATOMIC_RELEASE);
     }
@@ -963,7 +1052,10 @@ static esp_err_t boot_state(void *ctx)
        instead of offering it as if it were new. */
     const esp_partition_t *bad = esp_ota_get_last_invalid_partition();
     esp_app_desc_t d;
-    if (bad && esp_ota_get_partition_description(bad, &d) == ESP_OK)
+    /* Exiting a game deliberately rolls back its trial. Keep this out
+       of the failed firmware update notice. */
+    if (bad && esp_ota_get_partition_description(bad, &d) == ESP_OK &&
+        !native_guest(&d))
         snprintf(s_failed, sizeof(s_failed), "%s", d.version);
     return ESP_OK;
 }
@@ -1060,6 +1152,163 @@ static ls_act_status_t a_step(const ls_args_t *in, ls_val_t *out)
     default:          return LS_ACT_FAILED;
     }
 }
+
+
+#if LS_HAS_NATIVE_GUESTS
+#include "tui/ls_icons.h"
+#include "esp_rom_sys.h"
+#include <sys/stat.h>
+#include "ls_module_store.inc"
+
+static tui_rect game_play, game_back, game_manager;
+static bool is_hl, game_ready, slots_new;
+static char guest_title[16];
+static const char *game_note = "Quit to return to LakeShark";
+
+static esp_err_t game_slot(void *start)
+{
+    const esp_partition_t *home = esp_ota_get_running_partition();
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    const esp_partition_t *game = esp_ota_get_next_update_partition(NULL);
+    esp_app_desc_t desc;
+    if (!home || !game || !boot || home->address != boot->address ||
+        home->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_0 || home->address != 0x10000 ||
+        game->subtype != ESP_PARTITION_SUBTYPE_APP_OTA_1 || home->size != game->size ||
+        game->address != home->address + home->size ||
+        (home->size != 0x480000 && home->size != 0x5c0000) ||
+        !slot_guest(game, &desc))
+        return ESP_ERR_NOT_FOUND;
+    if (!start) {
+        is_hl = !strncmp(desc.project_name, "lakeshark_hl_tdp4", sizeof(desc.project_name));
+        if (is_hl) strcpy(guest_title, "HALF-LIFE");
+        else {
+            size_t i = 0;
+            for (; i < sizeof(guest_title)-1 && desc.project_name[6+i]; ++i) {
+                char c = desc.project_name[6+i];
+                guest_title[i] = c == '_' ? ' ' : (c >= 'a' && c <= 'z' ? c-32 : c);
+            }
+            guest_title[i] = 0;
+        }
+        return ESP_OK;
+    }
+    if (!home_settled(home)) return ESP_ERR_INVALID_STATE;
+    return esp_ota_set_boot_partition(game);
+}
+
+static void game_start(void)
+{
+    if (!ls_ota_c6_acquire()) {
+        game_note = "Update busy or still on trial";
+        return;
+    }
+    struct stat file;
+    if (is_hl && (stat("/sdcard/valve/maps/c0a0.bsp", &file) != 0 ||
+        stat("/sdcard/valve/halflife.wad", &file) != 0)) {
+        game_note = "Check the valve folder on SD";
+    } else if (ls_nvs_run(game_slot, &game_play, 0) != ESP_OK) {
+        game_note = "Game slot unavailable";
+    } else {
+        ls_panel_blank(BLANK_FADE_MS);
+        vTaskDelay(pdMS_TO_TICKS(80));
+        // Reset both SDMMC slots including the hosted C6 link. A CPU-only
+        // restart can leave the card timing out on its first data request.
+        esp_rom_software_reset_system();
+    }
+    ls_ota_c6_release();
+}
+
+static void game_enter(void)
+{
+    /* MODULES may have parked or swapped the guest since boot. */
+    game_ready = !mod_working() && ls_nvs_run(game_slot,NULL,0)==ESP_OK;
+    if (!game_ready) {
+        game_note = slots_new ? "Open MODULES to load a guest" : "Slot 2 is empty";
+    } else game_note = is_hl ? "Quit to return to LakeShark" : "Reset to return to LakeShark";
+    game_play = game_back = game_manager = tui_rect_make(0,0,0,0);
+}
+
+static bool game_hit(tui_rect b, int x, int y);
+#include "ls_module_ui.inc"
+
+static void game_draw(tui_surface *sf, tui_rect a)
+{
+    const int mid = a.x + a.w/2, y = a.y + a.h/2;
+    const uint8_t ink = TUI_ATTR(TUI_CYAN | TUI_BRIGHT, TUI_BLACK);
+    tui_fill(sf, a, ' ', TUI_ATTR(TUI_WHITE, TUI_BLACK));
+    if (a.w < 34 || a.h < 13) {
+        game_play = game_back = game_manager = tui_rect_make(0,0,0,0);
+        tui_put_str(sf, a, a.x, a.y, "Open full screen", ink);
+        return;
+    }
+    tui_put_str(sf, a, mid-(int)strlen(guest_title)/2, y-4, guest_title, ink);
+    tui_put_str(sf, a, mid-11, y-2, "Native module   Slot 2", TUI_ATTR(TUI_WHITE,TUI_BLACK));
+    tui_put_str(sf, a, mid-(int)strlen(game_note)/2, y-1, game_note, ink);
+    /* No PLAY over an empty slot, no MODULES where the table has no room. */
+    game_play = game_ready ? tui_rect_make(mid-16,y+1,10,3) : tui_rect_make(0,0,0,0);
+    game_back = tui_rect_make(mid+6,y+1,10,3);
+    game_manager = slots_new ? tui_rect_make(mid-5,y+1,10,3) : tui_rect_make(0,0,0,0);
+    tui_rect keys[]={game_play,game_manager,game_back};
+    const char *names[]={is_hl?"PLAY":"OPEN","MODULES","BACK"};
+    for (int i=0;i<3;i++) {
+        if (!keys[i].w) continue;
+        ls_fill_dither(sf,keys[i],LS_DITHER_LIGHT,TUI_CYAN);
+        tui_box(sf,keys[i],NULL,i==0 ? MC_TITLE : MC_EDGE);
+        tui_put_str(sf,keys[i],keys[i].x+(10-(int)strlen(names[i]))/2,y+2,names[i],MC_LIT);
+    }
+    mod_water(sf,tui_rect_make(mid-16,y+5,32,a.y+a.h-y-6),(unsigned)(esp_timer_get_time()/85000));
+}
+
+static bool game_hit(tui_rect b, int x, int y)
+{
+    return x >= b.x && x < b.x+b.w && y >= b.y && y < b.y+b.h;
+}
+
+static bool game_touch(int x, int y)
+{
+    if (game_hit(game_manager,x,y)) ls_app_open_id("modules");
+    else if (game_hit(game_play,x,y)) game_start();
+    else if (game_hit(game_back,x,y)) {
+        const ls_app_t *home = ls_app_by_id("home");
+        ls_tui_screen_show(home ? ls_tui_screen_index_of(home->screen) : 0);
+    }
+    return true;
+}
+
+
+static esp_err_t layout_job(void *out)
+{
+    *(bool *)out = slots_expanded();
+    return ESP_OK;
+}
+
+void ls_ota_register_game(void)
+{
+    ls_panel_fb_t fb;
+    if (!ls_panel_fb(&fb) || fb.width != 568 || fb.height != 1232) return;
+    /* Boards updated over Wi-Fi keep the original table, where MODULES can
+       do nothing; a guest installed there by USB still gets its tile. */
+    ls_nvs_run(layout_job, &slots_new, 0);
+    if (slots_new) mod_register();
+    if (ls_nvs_run(game_slot, NULL, 0) != ESP_OK) return;
+    static const ls_app_doc_t doc = {
+        .purpose = "Restart into the installed native module.",
+        .records = LS_APP_RECORDS_AUTOMATIC,
+        .record_note = "A reset returns to LakeShark.",
+        .gps = LS_APP_GPS_UNUSED
+    };
+    static const ls_tui_screen_t screen = {
+        .name = guest_title, .hint = "OPEN  restart into module",
+        .enter = game_enter, .draw = game_draw, .touch = game_touch
+    };
+    const ls_app_t app = {
+        .id = is_hl ? "halflife" : "native_slot", .name = guest_title, .sub = is_hl ? "Xash3D" : "Slot 2",
+        .hue = TUI_CYAN, .cat = LS_APP_EXTRA, .icon = LS_ICON_CHIP,
+        .screen = &screen, .doc = &doc
+    };
+    int rc = ls_app_register(&app);
+    if (rc < 0) ESP_LOGW(TAG, "Native slot: %s", ls_app_register_why(rc));
+}
+#endif
 
 void ls_ota_publish(void)
 {
@@ -1189,16 +1438,17 @@ static int ota_cmd(int argc, char **argv)
                 LS_FPUTS(msg_ls_ota_ota_busy_change_the, "ota: busy; change the manifest when the job is done\n", stdout);
                 return 1;
             }
-            const bool def = !strcmp(argv[2], "default") || !strcmp(argv[2], OLD_DEFAULT_URL);
-            if (!def && strncmp(argv[2], "https://", 8)) {
+            const char *url = !strcmp(argv[2], "dev") ? DEV_URL : argv[2];
+            const bool def = !strcmp(url, "default") || !strcmp(url, OLD_DEFAULT_URL);
+            if (!def && strncmp(url, "https://", 8)) {
                 printf("ota: the manifest must be on https\n");
                 return 1;
             }
-            if (ls_nvs_run(url_save, def ? NULL : argv[2], 3072) != ESP_OK) {
+            if (ls_nvs_run(url_save, def ? NULL : (void *)url, 3072) != ESP_OK) {
                 printf("ota: could not save\n");
                 return 1;
             }
-            snprintf(s_url, sizeof(s_url), "%s", def ? DEFAULT_URL : argv[2]);
+            snprintf(s_url, sizeof(s_url), "%s", def ? DEFAULT_URL : url);
             s_stable_once = false;
             s_state = LS_OTA_ST_IDLE;
         }
@@ -1266,8 +1516,8 @@ void ls_ota_console_register(void)
     static const esp_console_cmd_t c = {
         .command = "ota",
         .help = LS_TXT(con_ls_ota_ota_help, "Updates over WiFi: 'ota' states, 'ota check', 'ota install [force]', "
-                "'ota restart', 'ota url [URL|default]', 'ota valid'"),
-        .hint = LS_TXT(con_ls_ota_ota_hint, "[check|install [force]|restart|url [URL|default]|valid]"),
+                "'ota restart', 'ota url [URL|default|dev]', 'ota valid'"),
+        .hint = LS_TXT(con_ls_ota_ota_hint, "[check|install [force]|restart|url [URL|default|dev]|valid]"),
         .func = ota_cmd,
         .argtable = NULL,
     };
