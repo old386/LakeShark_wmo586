@@ -279,12 +279,15 @@
 #define LS_BOARD_KEYBOARD_I2C_SDA_GPIO  46
 #define LS_BOARD_KEYBOARD_I2C_SCL_GPIO  45
 
-/* T-MixRF, vendor keyboard expansion configuration. Power is XL9555 IO0. */
-#define LS_BOARD_MIX_CC_CS 36
+/* T-MixRF desligado: IO53 virou DIN do PCM5102A */
+#if 0
+#define LS_BOARD_MIX_CC_CS   36
 #define LS_BOARD_MIX_CC_GDO0 25
-#define LS_BOARD_MIX_NRF_CS 54
-#define LS_BOARD_MIX_NRF_CE 53
-#define LS_BOARD_MIX_NFC_CS 27
+#define LS_BOARD_MIX_NRF_CS  54
+#define LS_BOARD_MIX_NRF_CE  53
+#define LS_BOARD_MIX_NFC_CS  27
+#endif
+
 
 /* TCA8418 keypad matrix, 10 columns x 7 rows.  Address is fixed at 0x34 and
    the interrupt is a direct GPIO, so the keypad is the one part of this
